@@ -1,4 +1,5 @@
-// Biltong Box dashboard v1.1 (23 Dec 2026): adds the Update available card
+// Biltong Box dashboard v1.2 (24 Dec 2026): this script is now the box's main page (web_server js_url: /0.js).
+// ESPHome's own page loads from oi.esphome.io when you open "Service page" (needs internet).
 // Served by the box itself (web_server js_include), so it needs no internet.
 // It draws a simple dashboard over ESPHome's own page and reads the same live
 // data stream (/events). "Service page" shows ESPHome's full page underneath.
@@ -312,7 +313,18 @@
     root.addEventListener("input", function (ev) { if (ev.target.tagName === "INPUT") ev.target.setAttribute("data-dirty", "1"); });
   }
 
+  var svcLoaded = false;
+  function loadService() {
+    if (svcLoaded || document.querySelector("esp-app script, script[data-esp]")) return;
+    svcLoaded = true;
+    if (!document.querySelector("esp-app")) document.body.appendChild(document.createElement("esp-app"));
+    var sc = document.createElement("script");
+    sc.type = "module"; sc.src = "https://oi.esphome.io/v3/www.js"; sc.setAttribute("data-esp", "1");
+    sc.onerror = function () { svcLoaded = false; toast("The service page needs internet"); showDash(true); };
+    document.head.appendChild(sc);
+  }
   function showDash(yes) {
+    if (!yes) loadService();
     root.style.display = yes ? "block" : "none";
     document.getElementById("bdback").style.display = yes ? "none" : "block";
     try { localStorage.setItem("bd-service", yes ? "" : "1"); } catch (e) {}
