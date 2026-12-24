@@ -8,4 +8,4 @@ version there is newer than the one it is running, its dashboard shows
 `.ota.bin` file named in the manifest and installs it itself.
 
 To release an update, follow the steps at the end of `CHANGELOG.md`.
-every box to update.
+Only change this repository when you mean every box to update.
