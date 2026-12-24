@@ -9,7 +9,8 @@
       "ota": {
         "path": "",
         "md5": "",
-        "summary": "v3.3 is installed by USB. No update yet."
+        "summary": "v3.3 (24 Dec 2026): web dashboard, Start Wet/Medium/Dry buttons, self-update. Installed by USB; no update yet.",
+        "release_url": "https://github.com/Jetmac78/biltong-box-updates/blob/main/CHANGELOG.md"
       }
     }
   ]

@@ -1,0 +1,47 @@
+# Changelog
+
+Firmware for the biltong box (ESP32 controller, `biltong-box`) and its door display
+(ESP32-S3 touchscreen, `biltong-display`). Newest first. Each version carries the
+changes before it. Only the box updates itself from this repository; the display is
+installed from ESPHome Device Builder.
+
+## Box v3.3 — 24 Dec 2026 (installed on box 1)
+- Web dashboard is now the box's main page (`web_server: local: false`, `js_url: /0.js`,
+  `js_include: packages/biltong_dashboard_js.yaml`). Works without internet.
+- New buttons: Start Wet, Start Medium, Start Dry (same program as the door screen).
+- Self-update: `project: jetmac78.biltong-box` version 3.3; reads `manifest.json` here
+  every 6 hours and installs when someone taps **Install update**.
+- No Wi-Fi name or password inside the firmware; the box uses the network saved through
+  the setup hotspot or web.esphome.io.
+- Includes the v3.2 drying program and the v3.2.1 changes below.
+
+## Dashboard script 1.2 — 24 Dec 2026
+- Runs as the page itself. **Service page** loads ESPHome's own page from oi.esphome.io
+  (needs internet).
+- 1.1 (23 Dec): Update available card. 1.0 (23 Dec): first version.
+
+## Display v3.3.1 — 24 Dec 2026 (installed)
+- Faults screen: tap FAULT › to see each active fault and what to check.
+- Includes v3.3: Wet / Medium / Dry start screen, phase and day in the header.
+
+## Box v3.2.1 — 22 Dec 2026 (rolled into v3.3)
+- Scale calibration: `multiply` after `calibrate_linear` (raw_1l 0.53900, raw_1r 0.53252,
+  raw_2l 0.53890, raw_2r 0.52364).
+- Back-rod HX711 pins swapped to match plugs J32/J33 (raw_2l GPIO35/13, raw_2r GPIO34/23).
+- Sends `fault_heat_slow` and `overtemp` to the display for its Faults screen.
+
+## Box v3.2 — 20 Dec 2026 (rolled into v3.3)
+- One-tap drying program: Texture Wet 50 % / Medium 55 % / Dry 62 % weight loss;
+  phases Surface, Drying, Finishing, Done; no heat when idle or done; Tare ends the batch.
+
+## Earlier — 20 Dec 2026
+- Box v3.1: cutoff and probe spread in °F for Home Assistant.
+- Box v3: Settings-screen commands from the display; self-test button.
+- Display v3.2: temperatures in °F. Display v3 / v3.1: colour main screen, Settings screen,
+  single file, ESP-IDF pinned to 5.5.5.
+
+## Releasing an update
+1. Raise `version` under `project:` in biltong-box.yaml and build.
+2. Device Builder → Install → Advanced options → Download firmware binary → OTA update.
+3. Add the `.ota.bin` here and set `version`, `path`, `md5` and `summary` in `manifest.json`.
+4. Add an entry at the top of this file.
