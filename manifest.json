@@ -1,0 +1,16 @@
+{
+  "name": "Biltong Box",
+  "version": "3.3",
+  "home_assistant_domain": "esphome",
+  "new_install_prompt_erase": false,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "ota": {
+        "path": "",
+        "md5": "",
+        "summary": "v3.3 is installed by USB. No update yet."
+      }
+    }
+  ]
+}
