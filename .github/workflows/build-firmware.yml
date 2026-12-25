@@ -1,0 +1,105 @@
+# Builds the Smart Biltong Box firmware from firmware/smart-biltong-box.yaml.
+# Run it from the Actions tab: "Build firmware" > Run workflow.
+#   publish = false : build only (a test). The firmware file is kept with the run for 7 days.
+#   publish = true  : build, make a GitHub release, and point manifest.json at it, so every box
+#                     shows "Update available" within 6 hours.
+# Product defaults come from the repository's Actions secrets (Settings > Secrets and variables > Actions):
+#   PRODUCT_WEB_PASSWORD, PRODUCT_AP_PASSWORD, PRODUCT_API_KEY, PRODUCT_LINK_KEY
+name: Build firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish as the update for every box"
+        type: boolean
+        default: false
+      notes:
+        description: "One line for the update card (what changed)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firmware
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ESPHome (same version the configs were checked with)
+        run: pip install "esphome==2026.11.2"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.esphome
+          key: esphome-2026.11.2-${{ hashFiles('firmware/smart-biltong-box.yaml') }}
+          restore-keys: esphome-2026.11.2-
+
+      - name: Write product defaults into secrets.yaml (never committed)
+        env:
+          WEB: ${{ secrets.PRODUCT_WEB_PASSWORD }}
+          AP: ${{ secrets.PRODUCT_AP_PASSWORD }}
+          API: ${{ secrets.PRODUCT_API_KEY }}
+          LINK: ${{ secrets.PRODUCT_LINK_KEY }}
+        run: |
+          for v in WEB AP API LINK; do
+            if [ -z "${!v}" ]; then echo "::error::Actions secret for $v is missing (see the top of this file)"; exit 1; fi
+          done
+          python3 tools/write_secrets.py firmware/secrets.yaml
+
+      - name: Compile
+        working-directory: firmware
+        run: esphome compile smart-biltong-box.yaml
+
+      - name: Collect the firmware file
+        id: fw
+        run: |
+          VER=$(python3 tools/fw_version.py firmware/smart-biltong-box.yaml)
+          BIN=$(find firmware/.esphome/build/biltong-box -name firmware.ota.bin | head -1)
+          [ -n "$BIN" ] || { echo "::error::firmware.ota.bin not found"; exit 1; }
+          mkdir -p out && cp "$BIN" "out/smart-biltong-box-$VER.ota.bin"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "file=out/smart-biltong-box-$VER.ota.bin" >> "$GITHUB_OUTPUT"
+          echo "md5=$(md5sum "$BIN" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          ls -l out
+          rm -f firmware/secrets.yaml
+
+      - name: Keep the file with this run (test builds)
+        if: ${{ !inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-biltong-box-${{ steps.fw.outputs.version }}
+          path: out/
+          retention-days: 7
+
+      - name: Publish the release and update the manifest
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.fw.outputs.version }}
+          FILE: ${{ steps.fw.outputs.file }}
+          MD5: ${{ steps.fw.outputs.md5 }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          TAG="v$VER"
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "::error::Release $TAG already exists. Bump project version in the yaml first."; exit 1; fi
+          gh release create "$TAG" "$FILE" --title "Smart Biltong Box $VER" --notes "${NOTES:-See CHANGELOG.md}"
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/$(basename "$FILE")"
+          python3 tools/update_manifest.py manifest.json "$VER" "$URL" "$MD5" "${NOTES}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json
+          git commit -m "Publish firmware $VER"
+          git push

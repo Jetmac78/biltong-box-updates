@@ -5,6 +5,23 @@ Firmware for the biltong box (ESP32 controller, `biltong-box`) and its door disp
 changes before it. Only the box updates itself from this repository; the display is
 installed from ESPHome Device Builder.
 
+## Box v3.5 — product build (not published yet)
+- Built by GitHub Actions from `firmware/smart-biltong-box.yaml`; no personal passwords inside.
+- Customers can change the web login (dashboard: Advanced settings & service > Change login).
+  It is stored on the box. Door screen Settings > press and hold Reset login restores the factory login
+  (needs display v3.5).
+- Name everywhere: Smart Biltong Box. Setup hotspot: "Smart Biltong Box Setup".
+- Sends the drying rate to the display for "Amper daar! about N h to go".
+- Firmware upload from a computer now goes through the box's own page (behind the login),
+  not ESPHome's network push.
+- Dashboard 1.4: Smart Biltong Box name, badge and tab icon; Amper daar / Lekker! Klaar messages;
+  Change login form; only offers an update that is newer than the running version.
+
+## Box v3.4 — 24 Dec 2026 (installed on box 1 by hand)
+- Drying-cycle log every 15 minutes, kept through power cuts: `/log.json`, `/log.csv`.
+- Batch history (last 10 batches). Dashboard 1.3 adds the "This batch" chart and CSV download.
+- Not published here: that build held personal passwords.
+
 ## Box v3.3 — 24 Dec 2026 (installed on box 1)
 - Web dashboard is now the box's main page (`web_server: local: false`, `js_url: /0.js`,
   `js_include: packages/biltong_dashboard_js.yaml`). Works without internet.

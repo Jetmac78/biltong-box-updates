@@ -1,0 +1,1372 @@
+# PRODUCT BUILD - built by GitHub Actions from this file and published as the box's update.
+# Holds no personal passwords: every !secret below is a product default that customers get in the manual
+# (stored as GitHub Actions secrets and written into secrets.yaml at build time).
+# Updates come from GitHub; a file can also be uploaded on the box's own page (Service page > update).
+#
+# Smart Biltong Box controller (v3.5, 25 Dec 2026: customer can change the web login on the dashboard
+#   (Service > Change login); door screen Settings > Reset login puts it back. Smart Biltong Box name everywhere - Home Assistant name,
+#   setup hotspot "Smart Biltong Box Setup"; drying rate sent to the door display for its "Amper daar" message.
+#   Address stays http://biltong-box.local and Home Assistant entity IDs don't change.)
+# v3.4, 24 Dec 2026: drying-cycle log + batch history
+#   (every 15 min, kept through power cuts) at /log.json and /log.csv, shown on the dashboard;
+# v3.3c, 23 Dec 2026: customer build - self-update from GitHub,
+# no home Wi-Fi inside; web dashboard at http://biltong-box.local,
+# with Start Wet / Medium / Dry buttons; ESPHome's own page is behind "Service page")
+# v3.2.1 (22 Dec 2026): load-cell calibration, back-rod cell swap, heat-fault details for the display's Faults screen
+# v3.2 (20 Dec 2026): one-tap drying program - pick Wet, Medium or Dry
+# v3.1 (20 Dec 2026): cutoff and spread shown in °F in Home Assistant
+# v3 (20 Dec 2026): display Settings screen, self-test
+# Runs the whole box on its own: weighing, fans, thermostat and safety cut-outs.
+# Home Assistant is optional (history, phone alerts). The door display gets its data
+# straight from this board, over a cable or over Wi-Fi, and a local web page at http://biltong-box.local
+# replaces the Home Assistant controls.
+#
+# Heat: CGELE SSR-25DA solid-state relay on GPIO4 (driver merged in below). Heat needs no Wi-Fi.
+# SSR terminal 3 (+) <- GPIO4, terminal 4 (-) <- GND; terminals 1-2 in series with the bulb's
+# live wire plus a KSD301 ~50 C normally-closed cutoff.
+
+substitutions:
+  factory_user: biltong
+  factory_pass: !secret product_web_password   # factory login, printed in the manual
+
+esphome:
+  name: biltong-box
+  friendly_name: Smart Biltong Box
+  project:                        # v3.3c: the version the self-update compares with manifest.json
+    name: jetmac78.biltong-box
+    version: "3.5"
+  on_boot:
+  - priority: 700                 # v3.5: before Wi-Fi and the web server start
+    then:
+    - lambda: |-
+        // Use the customer's own web login if one has been saved; otherwise the factory login stays.
+        if (id(web_user)[0] && id(web_pass)[0]) {
+          web_server_base::global_web_server_base->set_auth_username(id(web_user).data());
+          web_server_base::global_web_server_base->set_auth_password(id(web_pass).data());
+          ESP_LOGI("login", "Using the customer's web login");
+        }
+  - priority: -100                # v3.4: after the web server is up
+    then:
+    - lambda: |-
+        // v3.4: serve the drying-cycle log. GET /log.json (dashboard chart) and /log.csv (download).
+        struct LogHandler : public AsyncWebHandler {
+          bool canHandle(AsyncWebServerRequest *req) const override {
+            if (req->method() != HTTP_GET) return false;
+            char ub[AsyncWebServerRequest::URL_BUF_SIZE];
+            StringRef u = req->url_to(ub);
+            return u == "/log.json" || u == "/log.csv";
+          }
+          void handleRequest(AsyncWebServerRequest *req) override {
+            char ub[AsyncWebServerRequest::URL_BUF_SIZE];
+            bool csv = req->url_to(ub) == "/log.csv";
+            AsyncResponseStream *st = req->beginResponseStream(csv ? "text/csv" : "application/json");
+            if (csv) st->addHeader("Content-Disposition", "attachment; filename=\"biltong-batch.csv\"");
+            char b[160];
+            int total = id(log_total), n = std::min(total, 480), first = total - n;
+            auto now = id(sntp_time).now();
+            if (csv) {
+              st->print("hours,temp_F,rh_pct,phase,heat_pct,exhaust_pct,circ_pct,rod1_loss_pct,rod2_loss_pct\r\n");
+            } else {
+              snprintf(b, sizeof(b), "{\"v\":1,\"active\":%s,\"start\":%u,\"now\":%u,\"min\":%d,\"s1\":%.0f,\"s2\":%.0f,\"tex\":%d,\"target\":%.0f,\"rows\":[",
+                       id(batch_active) ? "true" : "false", (unsigned) id(batch_epoch), (unsigned) (now.is_valid() ? now.timestamp : 0),
+                       id(batch_minutes), id(start_1), id(start_2), id(texture), id(target_loss).state);
+              st->print(b);
+            }
+            for (int k = first; k < total; k++) {
+              int slot = k % 480;
+              uint32_t w0 = id(log_buf)[slot * 2], w1 = id(log_buf)[slot * 2 + 1];
+              int t10 = w0 & 1023, rh = (w0 >> 10) & 127, ph = (w0 >> 17) & 7, heat = (w0 >> 20) & 127, ex = ((w0 >> 27) & 31) * 4;
+              int a = w1 & 1023, c = (w1 >> 10) & 1023, ci = ((w1 >> 20) & 31) * 4;
+              float hrs = (k + 1) * 0.25f;
+              if (csv) {
+                char tf[12], r1[12], r2[12], rr[8];
+                if (t10 == 1023) strcpy(tf, ""); else snprintf(tf, sizeof(tf), "%.1f", t10 / 10.0f * 1.8f + 32.0f);
+                if (rh == 127) strcpy(rr, ""); else snprintf(rr, sizeof(rr), "%d", rh);
+                if (a == 1023) strcpy(r1, ""); else snprintf(r1, sizeof(r1), "%.1f", a / 10.0f - 20.0f);
+                if (c == 1023) strcpy(r2, ""); else snprintf(r2, sizeof(r2), "%.1f", c / 10.0f - 20.0f);
+                snprintf(b, sizeof(b), "%.2f,%s,%s,%d,%d,%d,%d,%s,%s\r\n", hrs, tf, rr, ph, heat, ex, ci, r1, r2);
+              } else {
+                snprintf(b, sizeof(b), "%s[%d,%d,%d,%d,%d,%d,%d,%d,%d]", k == first ? "" : ",", (k + 1) * 15, t10, rh, ph, heat, ex, ci, a, c);
+              }
+              st->print(b);
+            }
+            if (!csv) {
+              st->print("],\"batches\":[");
+              int hn = id(batch_hist_n), m = std::min(hn, 10);
+              for (int j = 0; j < m; j++) {
+                int slot = (hn - 1 - j) % 10;           // newest first
+                uint32_t q0 = id(batch_hist)[slot * 4], q1 = id(batch_hist)[slot * 4 + 1];
+                uint32_t q2 = id(batch_hist)[slot * 4 + 2], q3 = id(batch_hist)[slot * 4 + 3];
+                snprintf(b, sizeof(b), "%s[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u]", j ? "," : "", (unsigned) q0,
+                         (unsigned) (q1 & 65535), (unsigned) (q1 >> 16), (unsigned) (q2 & 2047), (unsigned) ((q2 >> 11) & 16383),
+                         (unsigned) ((q2 >> 25) & 3), (unsigned) ((q2 >> 27) & 7), (unsigned) (q3 & 2047), (unsigned) ((q3 >> 11) & 2047),
+                         (unsigned) ((q3 >> 22) & 127));
+                st->print(b);
+              }
+              st->print("]}");
+            }
+            req->send(st);
+          }
+        };
+        static LogHandler handler;
+        web_server_base::global_web_server_base->add_handler(&handler);
+        // v3.5: POST /login (user, pass) changes the web page login. Only reachable after logging in.
+        struct LoginHandler : public AsyncWebHandler {
+          bool canHandle(AsyncWebServerRequest *req) const override {
+            if (req->method() != HTTP_POST) return false;
+            char ub[AsyncWebServerRequest::URL_BUF_SIZE];
+            return req->url_to(ub) == "/login";
+          }
+          void handleRequest(AsyncWebServerRequest *req) override {
+            std::string u = req->arg("user"), p = req->arg("pass");
+            auto ok = [](const std::string &v, size_t lo, size_t hi) {
+              if (v.size() < lo || v.size() > hi) return false;
+              for (char c : v) if (c < 33 || c > 126 || c == ':' || c == '"' || c == '\\') return false;
+              return true;
+            };
+            if (!ok(u, 1, 32) || !ok(p, 8, 64)) {
+              req->send(400, "text/plain", "Username 1 to 32 characters, password 8 to 64. No spaces, colons, quotes or backslashes.");
+              return;
+            }
+            auto &U = id(web_user); auto &P = id(web_pass);
+            U.fill(0); P.fill(0);
+            memcpy(U.data(), u.data(), u.size()); memcpy(P.data(), p.data(), p.size());
+            web_user->update(); web_pass->update(); global_preferences->sync();   // save to flash now
+            req->send(200, "text/plain", "ok");
+            web_server_base::global_web_server_base->set_auth_username(U.data());
+            web_server_base::global_web_server_base->set_auth_password(P.data());
+            ESP_LOGI("login", "Web login changed");
+          }
+        };
+        static LoginHandler login_handler;
+        web_server_base::global_web_server_base->add_handler(&login_handler);
+
+esp32:
+  board: esp32dev
+
+logger:
+
+# v3.4: clock for batch dates (from the internet when Wi-Fi is up; the log works without it)
+time:
+- platform: sntp
+  id: sntp_time
+  on_time_sync:
+  - lambda: |-
+      // back-fill the start date of a batch that began before the clock was set
+      auto now = id(sntp_time).now();
+      if (now.is_valid() && id(batch_active) && id(batch_epoch) == 0)
+        id(batch_epoch) = now.timestamp - id(batch_minutes) * 60;
+
+api:                              # optional: Home Assistant still sees everything if it's running
+  encryption:
+    key: !secret product_api_key   # product default: printed in the manual for adding the box to Home Assistant
+  reboot_timeout: 0s              # don't reboot just because Home Assistant is down
+
+ota:
+- platform: http_request          # v3.3c: lets the box download and install its own updates from GitHub
+- platform: web_server            # product build: upload a firmware file on the box's own page (behind the login)
+# No "platform: esphome" push from a computer in the product build: it would need its own password.
+
+# ---------- Self-update (v3.3c) ----------
+# Every 6 hours the box reads manifest.json from GitHub. If the version there is newer
+# than project.version above, the dashboard shows "Update available" with an Install button.
+http_request:
+  verify_ssl: true
+  timeout: 30s
+
+update:
+- platform: http_request
+  id: fw_update
+  name: "Firmware Update"
+  source: https://raw.githubusercontent.com/Jetmac78/biltong-box-updates/main/manifest.json
+  update_interval: 6h
+
+wifi:
+  # v3.3c customer build: no Wi-Fi name or password in the firmware. The box uses the network
+  # set through the "Smart Biltong Box Setup" hotspot or ESPHome Web, which it keeps in its memory.
+  reboot_timeout: 0s              # keep running the box even if Wi-Fi drops
+  ap:                             # fallback hotspot if your Wi-Fi is down
+    ssid: "Smart Biltong Box Setup"
+    password: !secret product_ap_password
+
+captive_portal:
+improv_serial:                    # lets ESPHome Web set Wi-Fi right after flashing
+
+# Local control page: http://biltong-box.local (or the board's IP)
+web_server:
+  port: 80
+  version: 3
+  local: false                    # v3.3c: the box's main page is the dashboard below, stored on the ESP32
+  js_url: "/0.js"                 # load the dashboard (served from js_include) as the page script
+  js_include: "packages/biltong_dashboard_js.yaml"   # dashboard script (JavaScript; the builder only stores .yaml files)
+  auth:
+    type: digest
+    username: ${factory_user}
+    password: ${factory_pass}   # factory login; the customer can change it on the dashboard (stored on the box)
+
+# ---------- Link to the door display ----------
+# The box talks on BOTH links at once, so the display can use either:
+#   wired: 4-wire cable, box GPIO5 (TX) -> display IO46, display IO45 -> box GPIO15 (RX), plus GND
+#   Wi-Fi: UDP broadcast on your network
+# Which one the display listens on is set in biltong-display.yaml.
+udp:
+
+uart:
+- id: display_uart
+    # GPIO5 and GPIO15 are the last free pins; both are boot "strapping" pins, which is fine here:
+    # TX idles high and the display's TX idles high, matching what the ESP32 expects at boot.
+  tx_pin:
+    number: GPIO5
+    ignore_strapping_warning: true
+  rx_pin:
+    number: GPIO15
+    ignore_strapping_warning: true
+  baud_rate: 115200
+
+packet_transport:
+- platform: udp
+  id: link_wifi
+  update_interval: 5s
+  encryption: !secret product_link_key
+  sensors: &tx_sensors
+  - loss_1
+  - loss_2
+  - weight_loss
+  - tx_target_loss
+  - box_temp
+  - tx_setpoint
+  - box_rh
+  - tx_rh_target
+  - tx_exhaust
+  - tx_circ
+  - heater_watts
+  - tx_rh_early
+  - tx_rh_late
+  - tx_cutoff
+  - tx_phase
+  - tx_hours
+  - tx_texture
+  - loss_rate_sensor           # v3.5: % per hour, for the display's "about 8 h to go"
+  binary_sensors: &tx_binary
+  - heat_on
+  - tx_auto_fans
+  - batch_done
+  - fault_climate
+  - fault_exhaust
+  - fault_circ
+  - fault_heat
+  - fault_heat_slow            # v3.1.3: heat fault details for the display
+  - overtemp
+  providers:
+  - name: biltong-display
+    encryption: !secret product_link_key
+
+- platform: uart
+  id: link_wired
+  uart_id: display_uart
+  update_interval: 5s
+  encryption: !secret product_link_key
+  sensors: *tx_sensors
+  binary_sensors: *tx_binary
+  providers:
+  - name: biltong-display
+    encryption: !secret product_link_key
+
+# Two I2C buses: both SHT30 probes are fixed at address 0x44
+i2c:
+- id: bus_a
+  sda: GPIO21
+  scl: GPIO22
+  scan: true
+- id: bus_b
+  sda: GPIO32
+  scl: GPIO33
+  scan: true
+
+globals:
+  # v3.5: the customer's own web login (empty = factory login). Reset from the door screen.
+- id: web_user
+  type: std::array<char, 33>
+  restore_value: true
+  initial_value: '{}'
+- id: web_pass
+  type: std::array<char, 65>
+  restore_value: true
+  initial_value: '{}'
+  # ---------- v3.4 drying-cycle log (15-min samples, 5 days, kept through power cuts) ----------
+  # Each sample is 2 words. w0: temp C*10 (10 bits) | RH (7) | phase (3) | heat % (7) | exhaust %/4 (5)
+  #                         w1: rod1 loss (%+20)*10 (10) | rod2 loss (10) | circ %/4 (5) | 7 spare
+- id: log_buf
+  type: std::array<uint32_t, 960>
+  restore_value: true
+- id: log_total               # samples written in this batch (oldest are overwritten after 480)
+  type: int
+  restore_value: true
+- id: heat_min_acc            # minutes the heater was on in the current 15-min slot
+  type: int
+  initial_value: '0'
+- id: batch_epoch             # batch start (Unix time), 0 if the clock was not set
+  type: uint32_t
+  restore_value: true
+- id: summary_done            # the summary for this batch is already written
+  type: bool
+  restore_value: true
+  # Last 10 batches, 4 words each. w0 start (Unix time) | w1 start1 g (16) | start2 g (16)
+  # w2 loss*10 (11) | hours*10 (14) | texture (2) | end reason (3: 1 done, 2 ended, 3 restarted, 4 tare)
+  # w3 rod1 loss*10 (11) | rod2 loss*10 (11) | target % (7)
+- id: batch_hist
+  type: std::array<uint32_t, 40>
+  restore_value: true
+- id: batch_hist_n            # summaries written ever (newest is at (n-1) % 10)
+  type: int
+  restore_value: true
+  # Tare offsets for the four cells (1 = front dowel, 2 = back dowel; L/R = wall)
+- id: tare_1l
+  type: float
+  restore_value: true
+  initial_value: '0'
+- id: tare_1r
+  type: float
+  restore_value: true
+  initial_value: '0'
+- id: tare_2l
+  type: float
+  restore_value: true
+  initial_value: '0'
+- id: tare_2r
+  type: float
+  restore_value: true
+  initial_value: '0'
+- id: start_1
+  type: float
+  restore_value: true
+  initial_value: '0'
+- id: start_2
+  type: float
+  restore_value: true
+  initial_value: '0'
+  # ---------- Drying program (v3.2) ----------
+- id: batch_active            # a batch is running (survives a power cut)
+  type: bool
+  restore_value: true
+  initial_value: 'false'
+- id: batch_minutes           # minutes since Start (survives a power cut)
+  type: int
+  restore_value: true
+  initial_value: '0'
+- id: texture                 # 0 Wet, 1 Medium, 2 Dry
+  type: int
+  restore_value: true
+  initial_value: '1'
+- id: dry_phase               # 0 idle, 1 surface drying, 2 drying, 3 finishing, 4 done
+  type: int
+  initial_value: '0'
+- id: loss_hist               # batch weight loss every 30 min, newest first (2 h of history)
+  type: std::array<float, 5>
+  initial_value: '{{NAN, NAN, NAN, NAN, NAN}}'
+- id: loss_rate               # % per hour over the last 2 h (NAN until there is data)
+  type: float
+  initial_value: 'NAN'
+- id: rh_target_now
+  type: float
+  initial_value: '60'
+  # Heat: what the thermostat asks for, what actually goes to the heater, and the safety latch
+- id: want_heat
+  type: bool
+  initial_value: 'false'
+- id: heater_cmd
+  type: bool
+  initial_value: 'false'
+- id: overtemp_latch
+  type: bool
+  initial_value: 'false'
+  # Last command number seen from the display, so each button press runs once
+- id: last_cmd_seq
+  type: int
+  initial_value: '-1'
+  # ---------- Self-test (v3) ----------
+- id: relay_test
+  type: bool
+  initial_value: 'false'
+- id: st_auto_was_on
+  type: bool
+  initial_value: 'true'
+- id: st_ex1          # exhaust rpm, exhaust running alone
+  type: float
+  initial_value: '0'
+- id: st_ci1          # circ rpm, exhaust running alone
+  type: float
+  initial_value: '0'
+- id: st_ex2          # exhaust rpm, circ running alone
+  type: float
+  initial_value: '0'
+- id: st_ci2          # circ rpm, circ running alone
+  type: float
+  initial_value: '0'
+
+output:
+- platform: ledc
+  id: exhaust_pwm
+  pin: GPIO25
+  frequency: 25000 Hz
+- platform: ledc
+  id: circ_pwm
+  pin: GPIO27
+  frequency: 25000 Hz
+
+fan:
+- platform: speed
+  id: exhaust_fan
+  name: "Exhaust Fan"
+  output: exhaust_pwm
+  restore_mode: RESTORE_DEFAULT_ON
+- platform: speed
+  id: circ_fan
+  name: "Circulation Fan"
+  output: circ_pwm
+  restore_mode: RESTORE_DEFAULT_ON
+
+switch:
+  # On = the ESP32 sets both fan speeds; off = you set them by hand on the web page
+- platform: template
+  id: auto_fans
+  name: "Auto Fan Control"
+  optimistic: true
+  restore_mode: RESTORE_DEFAULT_ON
+
+  # Heater SSR on GPIO4
+- platform: gpio
+  id: heater_relay
+  pin: GPIO4
+  internal: true
+  restore_mode: ALWAYS_OFF        # heat stays off through a reboot until the thermostat asks
+
+# ---------- Thermostat (was the Home Assistant generic thermostat) ----------
+climate:
+- platform: thermostat
+  id: box_thermostat
+  name: "Thermostat"
+  sensor: box_temp
+  visual:
+    min_temperature: 18
+    max_temperature: 34
+    temperature_step: 0.5
+  min_heating_off_time: 60s
+  min_heating_run_time: 60s
+  min_idle_time: 30s
+  heat_deadband: 0.5
+  heat_overrun: 0.3
+  heat_action:
+  - globals.set:
+      id: want_heat
+      value: 'true'
+  idle_action:
+  - globals.set:
+      id: want_heat
+      value: 'false'
+  default_preset: Drying
+  on_boot_restore_from: memory
+  preset:
+  - name: Drying
+    default_target_temperature_low: 27
+    mode: HEAT
+
+sensor:
+  # ---------- Rod 1 = front dowel (cells on left and right walls) ----------
+- platform: hx711
+  id: raw_1l
+  name: "Rod 1 Left Raw"
+  internal: false            # set to true once calibrated
+  dout_pin: GPIO16
+  clk_pin: GPIO17
+  gain: 128
+  update_interval: 5s
+  filters:
+  - median:
+      window_size: 7
+      send_every: 3
+  - calibrate_linear:
+    - 61000 -> 0            # REPLACE: raw value, empty saddle
+    - 281000 -> 1000        # REPLACE: raw value with known weight on the saddle
+  - multiply: 0.53900        # calibrated 22 Dec 2026: 1347 g hung at 3 spots, rod reads within 0.2 %
+  unit_of_measurement: g
+  accuracy_decimals: 0
+
+- platform: hx711
+  id: raw_1r
+  name: "Rod 1 Right Raw"
+  internal: false
+  dout_pin: GPIO18
+  clk_pin: GPIO19
+  gain: 128
+  update_interval: 5s
+  filters:
+  - median:
+      window_size: 7
+      send_every: 3
+  - calibrate_linear:
+    - 58000 -> 0            # REPLACE
+    - 276000 -> 1000        # REPLACE
+  - multiply: 0.53252        # calibrated 22 Dec 2026: 1347 g hung at 3 spots, rod reads within 0.2 %
+  unit_of_measurement: g
+  accuracy_decimals: 0
+
+- platform: template
+  id: weight_1
+  name: "Rod 1 Weight"
+  unit_of_measurement: g
+  accuracy_decimals: 0
+  update_interval: 15s
+  lambda: |-
+    // Front dowel: the dowel's weight is the sum of the cells under its two ends
+    float l = id(raw_1l).state, r = id(raw_1r).state;
+    if (isnan(l) || isnan(r)) return NAN;
+    return (l - id(tare_1l)) + (r - id(tare_1r));
+
+- platform: template
+  id: start_weight_1
+  name: "Rod 1 Starting Weight"
+  unit_of_measurement: g
+  accuracy_decimals: 0
+  update_interval: 60s
+  lambda: return id(start_1);
+
+- platform: template
+  id: loss_1
+  name: "Rod 1 Weight Loss"
+  unit_of_measurement: "%"
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float w = id(weight_1).state;
+    if (id(start_1) <= 0 || isnan(w)) return NAN;
+    return (1.0 - w / id(start_1)) * 100.0;
+
+  # ---------- Rod 2 = back dowel ----------
+- platform: hx711
+  id: raw_2l
+  name: "Rod 2 Left Raw"
+  internal: false
+  dout_pin: GPIO35
+  clk_pin: GPIO13            # v3.1.1: swapped - this HX711 sits under the back rod's LEFT end
+  gain: 128
+  update_interval: 5s
+  filters:
+  - median:
+      window_size: 7
+      send_every: 3
+  - calibrate_linear:
+    - 60000 -> 0            # REPLACE
+    - 279000 -> 1000        # REPLACE
+  - multiply: 0.53890        # calibrated 22 Dec 2026: 1347 g hung at 3 spots, rod reads within 0.2 %
+  unit_of_measurement: g
+  accuracy_decimals: 0
+
+- platform: hx711
+  id: raw_2r
+  name: "Rod 2 Right Raw"
+  internal: false
+  dout_pin: GPIO34
+  clk_pin: GPIO23            # v3.1.1: swapped - this HX711 sits under the back rod's RIGHT end
+  gain: 128
+  update_interval: 5s
+  filters:
+  - median:
+      window_size: 7
+      send_every: 3
+  - calibrate_linear:
+    - 59000 -> 0            # REPLACE
+    - 277000 -> 1000        # REPLACE
+  - multiply: 0.52364        # calibrated 22 Dec 2026: 1347 g hung at 3 spots, rod reads within 0.2 %
+  unit_of_measurement: g
+  accuracy_decimals: 0
+
+- platform: template
+  id: weight_2
+  name: "Rod 2 Weight"
+  unit_of_measurement: g
+  accuracy_decimals: 0
+  update_interval: 15s
+  lambda: |-
+    float l = id(raw_2l).state, r = id(raw_2r).state;
+    if (isnan(l) || isnan(r)) return NAN;
+    return (l - id(tare_2l)) + (r - id(tare_2r));
+
+- platform: template
+  id: start_weight_2
+  name: "Rod 2 Starting Weight"
+  unit_of_measurement: g
+  accuracy_decimals: 0
+  update_interval: 60s
+  lambda: return id(start_2);
+
+- platform: template
+  id: loss_2
+  name: "Rod 2 Weight Loss"
+  unit_of_measurement: "%"
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float w = id(weight_2).state;
+    if (id(start_2) <= 0 || isnan(w)) return NAN;
+    return (1.0 - w / id(start_2)) * 100.0;
+
+  # ---------- Whole batch (both loaded dowels) ----------
+- platform: template
+  id: weight_loss
+  name: "Weight Loss"
+  unit_of_measurement: "%"
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float start = 0, now = 0;
+    if (id(start_1) > 0 && !isnan(id(weight_1).state)) { start += id(start_1); now += id(weight_1).state; }
+    if (id(start_2) > 0 && !isnan(id(weight_2).state)) { start += id(start_2); now += id(weight_2).state; }
+    if (start <= 0) return NAN;
+    return (1.0 - now / start) * 100.0;
+
+  # ---------- Climate probes A and B ----------
+- platform: sht3xd
+  i2c_id: bus_a
+  address: 0x44
+  update_interval: 30s
+  temperature:
+    id: temp_a
+    name: "Temperature A"
+  humidity:
+    id: rh_a
+    name: "Humidity A"
+
+- platform: sht3xd
+  i2c_id: bus_b
+  address: 0x44
+  update_interval: 30s
+  temperature:
+    id: temp_b
+    name: "Temperature B"
+  humidity:
+    id: rh_b
+    name: "Humidity B"
+
+  # Combined readings: average of both, or whichever one is still working
+- platform: template
+  id: box_temp
+  name: "Temperature"
+  unit_of_measurement: "°C"
+  device_class: temperature
+  state_class: measurement
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float a = id(temp_a).state, b = id(temp_b).state;
+    if (isnan(a)) return b;
+    if (isnan(b)) return a;
+    return (a + b) / 2.0;
+
+- platform: template
+  id: box_rh
+  name: "Humidity"
+  unit_of_measurement: "%"
+  device_class: humidity
+  state_class: measurement
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float a = id(rh_a).state, b = id(rh_b).state;
+    if (isnan(a)) return b;
+    if (isnan(b)) return a;
+    return (a + b) / 2.0;
+
+- platform: template
+  id: temp_spread
+  internal: true                 # used by the drying logic in °C; Home Assistant gets the °F copy below
+  unit_of_measurement: "°C"
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float a = id(temp_a).state, b = id(temp_b).state;
+    if (isnan(a) || isnan(b)) return NAN;
+    return fabs(a - b);
+
+- platform: copy
+  source_id: temp_spread
+  id: temp_spread_f
+  name: "Temperature Spread"
+  unit_of_measurement: "°F"
+  accuracy_decimals: 1
+  filters:
+  - multiply: 1.8                # a temperature difference: 1 °C apart = 1.8 °F apart
+
+- platform: template
+  id: rh_spread
+  name: "Humidity Spread"
+  unit_of_measurement: "%"
+  accuracy_decimals: 1
+  update_interval: 30s
+  lambda: |-
+    float a = id(rh_a).state, b = id(rh_b).state;
+    if (isnan(a) || isnan(b)) return NAN;
+    return fabs(a - b);
+
+  # ---------- Values sent to the display ----------
+- platform: template
+  id: tx_rh_target
+  name: "Humidity Target"
+  unit_of_measurement: "%"
+  accuracy_decimals: 0
+  update_interval: 10s
+  lambda: return id(rh_target_now);
+
+- platform: template
+  id: tx_phase
+  internal: true
+  update_interval: 10s
+  lambda: return (float) id(dry_phase);
+
+- platform: template
+  id: tx_hours
+  name: "Batch Hours"
+  unit_of_measurement: "h"
+  accuracy_decimals: 0
+  update_interval: 60s
+  lambda: 'return id(batch_active) ? id(batch_minutes) / 60.0f : NAN;'
+
+- platform: template
+  id: tx_texture
+  internal: true
+  update_interval: 10s
+  lambda: return (float) id(texture);
+
+- platform: template
+  id: loss_rate_sensor
+  name: "Drying Rate"
+  unit_of_measurement: "%/h"
+  accuracy_decimals: 2
+  update_interval: 60s
+  lambda: return id(loss_rate);
+
+- platform: template
+  id: tx_setpoint
+  internal: true
+  update_interval: 10s
+  lambda: return id(box_thermostat).target_temperature;
+
+- platform: template
+  id: tx_target_loss
+  internal: true
+  update_interval: 10s
+  lambda: return id(target_loss).state;
+
+- platform: template
+  id: tx_rh_early
+  internal: true
+  update_interval: 10s
+  lambda: return id(rh_early).state;
+
+- platform: template
+  id: tx_rh_late
+  internal: true
+  update_interval: 10s
+  lambda: return id(rh_late).state;
+
+- platform: template
+  id: tx_cutoff
+  internal: true
+  update_interval: 10s
+  lambda: return id(cutoff_temp).state;
+
+- platform: template
+  id: tx_exhaust
+  internal: true
+  update_interval: 10s
+  lambda: 'return id(exhaust_fan).state ? (float) id(exhaust_fan).speed : 0.0f;'
+
+- platform: template
+  id: tx_circ
+  internal: true
+  update_interval: 10s
+  lambda: 'return id(circ_fan).state ? (float) id(circ_fan).speed : 0.0f;'
+
+  # ---------- Commands from the display (button presses) ----------
+  # The display sends seq * 1000 + code (see handle_cmd): buttons and Settings-screen values.
+  # Heard on either link; each press has a new seq, so it runs only once.
+- platform: packet_transport
+  transport_id: link_wired
+  provider: biltong-display
+  remote_id: display_cmd
+  id: display_cmd_wired
+  internal: true
+  on_value:
+  - script.execute:
+      id: handle_cmd
+      v: !lambda 'return (int) x;'
+- platform: packet_transport
+  transport_id: link_wifi
+  provider: biltong-display
+  remote_id: display_cmd
+  id: display_cmd_wifi
+  internal: true
+  on_value:
+  - script.execute:
+      id: handle_cmd
+      v: !lambda 'return (int) x;'
+
+  # ---------- Fan speeds, Wi-Fi ----------
+- platform: pulse_counter
+  id: exhaust_rpm
+  name: "Exhaust Fan RPM"
+  pin:
+    number: GPIO26
+    mode:
+      input: true
+      pullup: true
+  unit_of_measurement: RPM
+  update_interval: 30s
+  filters:
+  - multiply: 0.5            # PC fans give 2 pulses per revolution
+
+- platform: pulse_counter
+  id: circ_rpm
+  name: "Circulation Fan RPM"
+  pin:
+    number: GPIO14
+    mode:
+      input: true
+      pullup: true
+  unit_of_measurement: RPM
+  update_interval: 30s
+  filters:
+  - multiply: 0.5
+
+- platform: wifi_signal
+  name: "WiFi Signal"
+  update_interval: 120s
+
+- platform: template
+  id: heater_watts
+  internal: true
+  update_interval: never
+  lambda: return NAN;
+
+number:
+- platform: template
+  id: target_loss
+  name: "Target Weight Loss"
+  min_value: 30
+  max_value: 70
+  step: 1
+  initial_value: 55
+  optimistic: true
+  restore_value: true
+  unit_of_measurement: "%"
+
+- platform: template
+  id: rh_early
+  name: "Humidity Target Early"
+  min_value: 40
+  max_value: 80
+  step: 1
+  initial_value: 65
+  optimistic: true
+  restore_value: true
+  unit_of_measurement: "%"
+
+- platform: template
+  id: rh_late
+  name: "Humidity Target Late"
+  min_value: 30
+  max_value: 70
+  step: 1
+  initial_value: 50
+  optimistic: true
+  restore_value: true
+  unit_of_measurement: "%"
+
+  # Heat is cut above this and stays off until the box is 3 °C cooler
+- platform: template
+  id: cutoff_temp
+  name: "Over-Temperature Cutoff"
+  min_value: 30
+  max_value: 45
+  step: 1
+  initial_value: 35
+  optimistic: true
+  restore_value: true
+  unit_of_measurement: "°C"
+  device_class: temperature      # lets Home Assistant show it in °F (the box keeps working in °C)
+
+binary_sensor:
+- platform: template
+  id: done_1
+  name: "Rod 1 Done"
+  lambda: |-
+    if (id(start_1) <= 0 || isnan(id(loss_1).state)) return false;
+    return id(loss_1).state >= id(target_loss).state;
+
+- platform: template
+  id: done_2
+  name: "Rod 2 Done"
+  lambda: |-
+    if (id(start_2) <= 0 || isnan(id(loss_2).state)) return false;
+    return id(loss_2).state >= id(target_loss).state;
+
+- platform: template
+  id: batch_done
+  name: "Batch Done"
+  lambda: |-
+    bool active1 = id(start_1) > 0;
+    bool active2 = id(start_2) > 0;
+    if (!active1 && !active2) return false;
+    return (!active1 || id(done_1).state) && (!active2 || id(done_2).state);
+
+- platform: template
+  id: fault_climate
+  name: "Climate Sensor Fault"
+  device_class: problem
+  lambda: |-
+    float ta = id(temp_a).state, tb = id(temp_b).state;
+    float ha = id(rh_a).state, hb = id(rh_b).state;
+    if (isnan(ta) || isnan(tb) || isnan(ha) || isnan(hb)) return true;
+    return fabs(ta - tb) > 2.0 || fabs(ha - hb) > 5.0;
+  filters:
+  - delayed_on: 5min
+
+- platform: template
+  id: fault_exhaust
+  name: "Exhaust Fan Fault"
+  device_class: problem
+  lambda: |-
+    if (!id(exhaust_fan).state || id(exhaust_fan).speed < 20) return false;
+    return isnan(id(exhaust_rpm).state) || id(exhaust_rpm).state < 200;
+  filters:
+  - delayed_on: 2min
+
+- platform: template
+  id: fault_circ
+  name: "Circulation Fan Fault"
+  device_class: problem
+  lambda: |-
+    if (!id(circ_fan).state || id(circ_fan).speed < 20) return false;
+    return isnan(id(circ_rpm).state) || id(circ_rpm).state < 200;
+  filters:
+  - delayed_on: 2min
+
+  # Heat has been on for 30 minutes and the box is still 3 °C or more under the setpoint
+- platform: template
+  id: fault_heat_slow
+  name: "Heat Not Reaching Target"
+  device_class: problem
+  lambda: |-
+    float t = id(box_temp).state;
+    return id(heater_cmd) && !isnan(t) && t < id(box_thermostat).target_temperature - 3.0;
+  filters:
+  - delayed_on: 30min
+
+- platform: template
+  id: overtemp
+  name: "Over-Temperature Cutoff Active"
+  device_class: problem
+  lambda: return id(overtemp_latch);
+
+  # Any heat problem, for the display's FAULT state
+- platform: template
+  id: fault_heat
+  internal: true
+  lambda: return id(fault_heat_slow).state || id(overtemp).state || id(heat_hw_fault).state;
+
+- platform: template
+  id: heat_on
+  name: "Heat On"
+  lambda: return id(heater_cmd);
+
+- platform: template
+  id: tx_auto_fans
+  internal: true
+  lambda: return id(auto_fans).state;
+
+- platform: template
+  id: heat_hw_fault
+  internal: true
+  lambda: return false;
+interval:
+  # ---------- Heat drive with safety interlocks (every 15 s) ----------
+- interval: 15s
+  then:
+  - lambda: |-
+      float t = id(box_temp).state;
+      float cutoff = id(cutoff_temp).state;
+      // Over-temperature latch with 3 °C hysteresis
+      if (!isnan(t) && t > cutoff) id(overtemp_latch) = true;
+      else if (!isnan(t) && t < cutoff - 3.0) id(overtemp_latch) = false;
+      bool lockout = isnan(t)                     // both probes dead: never heat blind
+                  || id(overtemp_latch)
+                  || id(fault_exhaust).state      // no exhaust: don't cook the box
+                  || id(dry_phase) == 0           // no batch running: no heat
+                  || id(dry_phase) == 4;          // batch done: no heat
+      id(heater_cmd) = (id(want_heat) && !lockout) || (id(relay_test) && !id(overtemp_latch));   // relay_test: self-test button
+  - script.execute:
+      id: heater_set
+      heat: !lambda 'return id(heater_cmd);'
+
+  # ---------- Drying program clock and phase (every 60 s) ----------
+- interval: 60s
+  then:
+  - lambda: |-
+      if (!id(batch_active)) { id(dry_phase) = 0; return; }
+      id(batch_minutes) += 1;
+      float hours = id(batch_minutes) / 60.0f;
+      float loss = id(weight_loss).state;
+      float target = id(target_loss).state;
+      // Weight-loss history every 30 min -> drying rate over the last 2 h
+      if (id(batch_minutes) % 30 == 0) {
+        auto &h = id(loss_hist);
+        for (int k = 4; k > 0; k--) h[k] = h[k - 1];
+        h[0] = loss;
+        id(loss_rate) = (!isnan(h[0]) && !isnan(h[4])) ? (h[0] - h[4]) / 2.0f : NAN;
+      }
+      int p;
+      if (!isnan(loss)) {
+        // Scales working: phases follow the meat
+        if (id(batch_done).state) p = 4;
+        else if ((loss < 15 && hours < 48) || hours < 24) p = 1;   // surface: at least 24 h, at most 48 h
+        else if (loss < target - 10) p = 2;
+        else p = 3;
+      } else {
+        // No scales yet: phases follow the clock; the batch never ends by itself
+        p = hours < 36 ? 1 : (hours < 96 ? 2 : 3);
+      }
+      if (p != id(dry_phase)) ESP_LOGI("program", "Phase %d -> %d at %.1f h, loss %.1f%%", id(dry_phase), p, hours, loss);
+      id(dry_phase) = p;
+      // v3.4: batch reached its target -> write the summary once
+      if (p == 4 && !id(summary_done)) id(write_summary).execute(1);
+      // v3.4: cycle log, one sample every 15 minutes
+      if (id(heater_cmd)) id(heat_min_acc) += 1;
+      if (id(batch_minutes) % 15 == 0) {
+        auto cl = [](float v, float lo, float hi) { return isnan(v) ? lo : std::max(lo, std::min(hi, v)); };
+        float t = id(box_temp).state, rh = id(box_rh).state;
+        uint32_t t10 = isnan(t) ? 1023 : (uint32_t) cl(t * 10.0f, 0, 1022);
+        uint32_t r = isnan(rh) ? 127 : (uint32_t) cl(rh, 0, 100);
+        uint32_t heat = (uint32_t) std::min(100, id(heat_min_acc) * 100 / 15);
+        uint32_t ex = id(exhaust_fan).state ? (uint32_t) id(exhaust_fan).speed / 4 : 0;
+        uint32_t ci = id(circ_fan).state ? (uint32_t) id(circ_fan).speed / 4 : 0;
+        float l1 = id(loss_1).state, l2 = id(loss_2).state;
+        uint32_t a = isnan(l1) ? 1023 : (uint32_t) cl((l1 + 20.0f) * 10.0f, 0, 1022);
+        uint32_t b = isnan(l2) ? 1023 : (uint32_t) cl((l2 + 20.0f) * 10.0f, 0, 1022);
+        uint32_t w0 = (t10 & 1023) | (r & 127) << 10 | ((uint32_t) p & 7) << 17 | (heat & 127) << 20 | (std::min<uint32_t>(ex, 31) & 31) << 27;
+        uint32_t w1 = (a & 1023) | (b & 1023) << 10 | (std::min<uint32_t>(ci, 31) & 31) << 20;
+        int slot = id(log_total) % 480;
+        id(log_buf)[slot * 2] = w0;
+        id(log_buf)[slot * 2 + 1] = w1;
+        id(log_total) += 1;
+        id(heat_min_acc) = 0;
+      }
+
+  # ---------- Coordinated fan control (every 30 s) ----------
+- interval: 30s
+  then:
+  - lambda: |-
+      if (!id(auto_fans).state) return;
+      float rh = id(box_rh).state, t = id(box_temp).state;
+      float spread = id(temp_spread).state;
+      int p = id(dry_phase);
+      float target_t = id(box_thermostat).target_temperature;
+      if (isnan(target_t)) target_t = 24.0;
+
+      // Program table. Phase 1 = surface drying: more air, drier target.
+      // Phase 2-3 = fans about halved so the centre catches up. Idle/done: just keep air moving.
+      //                        idle  surface drying finish done
+      static const float BASE[5] = {15, 45,     25,    20,    15};
+      static const float CIRC[5] = {20, 40,     25,    20,    20};
+      float target_rh = (p == 1) ? id(rh_early).state : id(rh_late).state;
+      float base = BASE[p], circ = CIRC[p];
+
+      // Case-hardening guard: losing weight too fast early on -> ease the airflow, aim wetter
+      float rate = id(loss_rate);
+      if (p == 1 && !isnan(rate) && rate > 1.5) { base = std::max(15.0f, base - 15.0f); target_rh += 5; }
+      id(rh_target_now) = target_rh;
+
+      float ex = base;
+      if (p >= 1 && p <= 3 && !isnan(rh)) ex = base + (rh - target_rh) * 4.0f;   // +4% per 1% RH over target
+      if (isnan(rh) && p >= 1 && p <= 3) ex = 40.0;
+      // Warming up: don't pull heat out while the box is cold
+      if (!isnan(t) && t < target_t - 2.0 && p >= 1 && p <= 3) ex = std::min(ex, base);
+      // Too warm (over 27 C / 80 F): dump heat whatever the phase
+      if (!isnan(t) && t > 27.0) ex = std::max(ex, 70.0f);
+      ex = std::max(15.0f, std::min(ex, 100.0f));
+      // Uneven air between the probes: more circulation
+      if (!isnan(spread) && spread > 1.0 && p >= 1 && p <= 3) circ = std::max(circ, 45.0f);
+
+      auto e = id(exhaust_fan).turn_on();
+      e.set_speed((int) ex);
+      e.perform();
+      auto c = id(circ_fan).turn_on();
+      c.set_speed((int) circ);
+      c.perform();
+
+text_sensor:
+- platform: template
+  id: phase_text
+  name: "Drying Phase"
+  update_interval: 60s
+  lambda: |-
+    static const char *N[5] = {"Idle", "Surface drying", "Drying", "Finishing", "Done"};
+    int p = id(dry_phase);
+    return std::string(N[(p >= 0 && p <= 4) ? p : 0]);
+- platform: template
+  id: selftest_result
+  name: "Self Test Result"
+  update_interval: never
+
+script:
+  # v3.4: write one line of batch history (reason 1 done, 2 ended, 3 restarted, 4 tare)
+- id: write_summary
+  mode: queued
+  parameters:
+    reason: int
+  then:
+  - lambda: |-
+      if (id(summary_done) || id(batch_minutes) < 15) return;
+      auto c = [](float v, float hi) { return (uint32_t) (isnan(v) ? 0.0f : std::max(0.0f, std::min(hi, v))); };
+      uint32_t loss10 = c(id(weight_loss).state * 10.0f, 2047);
+      uint32_t h10 = c(id(batch_minutes) / 6.0f, 16383);
+      uint32_t w1 = c(id(start_1), 65535) | c(id(start_2), 65535) << 16;
+      uint32_t w2 = loss10 | h10 << 11 | ((uint32_t) id(texture) & 3) << 25 | ((uint32_t) reason & 7) << 27;
+      uint32_t w3 = c(id(loss_1).state * 10.0f, 2047) | c(id(loss_2).state * 10.0f, 2047) << 11 | c(id(target_loss).state, 127) << 22;
+      int slot = id(batch_hist_n) % 10;
+      id(batch_hist)[slot * 4] = id(batch_epoch);
+      id(batch_hist)[slot * 4 + 1] = w1;
+      id(batch_hist)[slot * 4 + 2] = w2;
+      id(batch_hist)[slot * 4 + 3] = w3;
+      id(batch_hist_n) += 1;
+      id(summary_done) = true;
+      ESP_LOGI("log", "Batch summary written: %.1f%% in %.1f h, reason %d", loss10 / 10.0f, h10 / 10.0f, reason);
+
+  # One-tap start from the door screen: texture 0 Wet, 1 Medium, 2 Dry.
+  # Sets the program values (24 C / 75 F, RH 50% early then 55%) and starts the batch.
+- id: start_batch
+  parameters:
+    tex: int
+  then:
+  - lambda: |-
+      static const char *OPT[3] = {"Wet", "Medium", "Dry"};
+      auto s = id(texture_sel).make_call();
+      s.set_option(OPT[tex]);
+      s.perform();
+      auto a = id(rh_early).make_call(); a.set_value(50); a.perform();
+      auto b = id(rh_late).make_call();  b.set_value(55); b.perform();
+      auto t = id(box_thermostat).make_call();
+      t.set_target_temperature(24.0f);
+      t.perform();
+  - delay: 200ms
+  - button.press: btn_start
+
+- id: handle_cmd
+  mode: queued
+  parameters:
+    v: int
+  then:
+  - lambda: |-
+      // v3: the display sends seq * 1000 + code
+      //   1 Start, 2 Tare, 3 Auto fans; 100+i setpoint 18+i/2; 200+i target loss 30+i;
+      //   300+i RH early 40+i; 400+i RH late 30+i; 500+i cutoff 30+i
+      //   v3.5: 5 reset web login;  v3.2: 4 End batch; 600+i start a batch with texture i (0 Wet, 1 Medium, 2 Dry)
+      int seq = v / 1000, code = v % 1000;
+      if (id(last_cmd_seq) < 0) { id(last_cmd_seq) = seq; return; }   // first packet after boot: just sync
+      if (seq == id(last_cmd_seq)) return;
+      id(last_cmd_seq) = seq;
+      int field = code / 100, i = code % 100;
+      if (code == 1) id(btn_start).press();
+      else if (code == 2) id(btn_tare).press();
+      else if (code == 3) id(auto_fans).toggle();
+      else if (code == 4) id(btn_end).press();
+      else if (code == 5) {   // v3.5: door screen Settings > Reset login: back to the factory login
+        id(web_user).fill(0); id(web_pass).fill(0);
+        web_user->update(); web_pass->update(); global_preferences->sync();
+        web_server_base::global_web_server_base->set_auth_username("${factory_user}");
+        web_server_base::global_web_server_base->set_auth_password("${factory_pass}");
+        ESP_LOGW("login", "Web login reset to the factory login from the door screen");
+      }
+      else if (field == 6 && i <= 2) id(start_batch).execute(i);
+      else if (field == 1 && i <= 32) {
+        auto call = id(box_thermostat).make_call();
+        call.set_target_temperature(18.0f + i / 2.0f);
+        call.perform();
+      }
+      else if (field == 2 && i <= 40) { auto c = id(target_loss).make_call(); c.set_value(30 + i); c.perform(); }
+      else if (field == 3 && i <= 40) { auto c = id(rh_early).make_call();    c.set_value(40 + i); c.perform(); }
+      else if (field == 4 && i <= 40) { auto c = id(rh_late).make_call();     c.set_value(30 + i); c.perform(); }
+      else if (field == 5 && i <= 15) { auto c = id(cutoff_temp).make_call(); c.set_value(30 + i); c.perform(); }
+      ESP_LOGI("display", "command %d (seq %d) applied", code, seq);
+
+- id: heater_set
+  mode: restart
+  parameters:
+    heat: bool
+  then:
+  - lambda: |-
+      if (heat) id(heater_relay).turn_on();
+      else id(heater_relay).turn_off();
+
+- id: selftest_run
+  mode: single
+  then:
+    - lambda: |-
+        id(st_auto_was_on) = id(auto_fans).state;
+        id(selftest_result).publish_state("Running... (about 75 s)");
+        ESP_LOGI("selftest", "Self test started: fans under test control");
+    - switch.turn_off: auto_fans
+    # Phase 1: exhaust alone at 100 %
+    - fan.turn_on:
+        id: exhaust_fan
+        speed: 100
+    - fan.turn_off: circ_fan
+    - delay: 35s
+    - lambda: |-
+        id(st_ex1) = isnan(id(exhaust_rpm).state) ? 0 : id(exhaust_rpm).state;
+        id(st_ci1) = isnan(id(circ_rpm).state) ? 0 : id(circ_rpm).state;
+    # Phase 2: circulation alone at 100 %
+    - fan.turn_off: exhaust_fan
+    - fan.turn_on:
+        id: circ_fan
+        speed: 100
+    - delay: 35s
+    - lambda: |-
+        id(st_ex2) = isnan(id(exhaust_rpm).state) ? 0 : id(exhaust_rpm).state;
+        id(st_ci2) = isnan(id(circ_rpm).state) ? 0 : id(circ_rpm).state;
+    # Checks
+    - lambda: |-
+        int pass = 0, fail = 0;
+        char line[110];
+        auto rep = [&](bool ok, const char *msg) {
+          if (ok) { pass++; ESP_LOGI("selftest", "PASS  %s", msg); }
+          else    { fail++; ESP_LOGW("selftest", "FAIL  %s", msg); }
+        };
+        float ta = id(temp_a).state, ha = id(rh_a).state;
+        float tb = id(temp_b).state, hb = id(rh_b).state;
+        snprintf(line, sizeof(line), "Probe A: %.1f C, %.0f %%RH", ta, ha);
+        rep(!isnan(ta) && !isnan(ha) && ta > 0 && ta < 60 && ha > 0 && ha <= 100, line);
+        snprintf(line, sizeof(line), "Probe B: %.1f C, %.0f %%RH", tb, hb);
+        rep(!isnan(tb) && !isnan(hb) && tb > 0 && tb < 60 && hb > 0 && hb <= 100, line);
+        if (!isnan(ta) && !isnan(tb)) {
+          snprintf(line, sizeof(line), "Probes agree: dT %.1f C, dRH %.0f %%", fabs(ta - tb), fabs(ha - hb));
+          rep(fabs(ta - tb) < 2.0 && fabs(ha - hb) < 5.0, line);
+        }
+        rep(!isnan(id(display_cmd_wired).state), "Display wired link (packets from display)");
+        snprintf(line, sizeof(line), "Wi-Fi connected, %.0f dBm", wifi::global_wifi_component->wifi_rssi() * 1.0f);
+        rep(wifi::global_wifi_component->is_connected(), line);
+        // Fans: each must spin when driven, and clearly faster than when the other fan is driven
+        snprintf(line, sizeof(line), "Exhaust fan (J5): %.0f rpm alone, %.0f rpm when off", id(st_ex1), id(st_ex2));
+        rep(id(st_ex1) > 500 && id(st_ex1) > id(st_ex2) + 200, line);
+        snprintf(line, sizeof(line), "Circ fan (J6): %.0f rpm alone, %.0f rpm when off", id(st_ci2), id(st_ci1));
+        rep(id(st_ci2) > 500 && id(st_ci2) > id(st_ci1) + 200, line);
+        if (id(st_ci1) > id(st_ex1) && id(st_ex2) > id(st_ci2))
+          ESP_LOGW("selftest", "HINT  Fan readings are crossed: the J5 and J6 plugs look swapped");
+        // Information only
+        ESP_LOGI("selftest", "INFO  Cells raw: 1L %.0f  1R %.0f  2L %.0f  2R %.0f (NaN = not connected)",
+                 id(raw_1l).state, id(raw_1r).state, id(raw_2l).state, id(raw_2r).state);
+        char res[64];
+        snprintf(res, sizeof(res), "%s: %d pass, %d fail (see log)", fail ? "FAIL" : "PASS", pass, fail);
+        id(selftest_result).publish_state(res);
+    # Hand the fans back
+    - lambda: |-
+        if (id(st_auto_was_on)) id(auto_fans).turn_on();
+        else { id(exhaust_fan).turn_off().perform(); id(circ_fan).turn_off().perform(); }
+        ESP_LOGI("selftest", "Self test finished");
+
+select:
+  # The one input: how dry you like it. Sets the target weight loss.
+- platform: template
+  id: texture_sel
+  name: "Texture"
+  options: ["Wet", "Medium", "Dry"]
+  initial_option: "Medium"
+  optimistic: true
+  restore_value: true
+  on_value:
+  - lambda: |-
+      id(texture) = (int) i;
+      static const float TARGET[3] = {50, 55, 62};   // % weight loss: wet centre / medium / dry
+      auto c = id(target_loss).make_call();
+      c.set_value(TARGET[i]);
+      c.perform();
+
+button:
+- platform: template
+  id: btn_tare
+  name: "Tare Scales"
+  on_press:
+  - lambda: |-
+      if (id(batch_active) && !id(summary_done)) id(write_summary).execute(4);   // v3.4
+      id(tare_1l) = id(raw_1l).state;
+      id(tare_1r) = id(raw_1r).state;
+      id(tare_2l) = id(raw_2l).state;
+      id(tare_2r) = id(raw_2r).state;
+      id(start_1) = 0;
+      id(start_2) = 0;
+      id(batch_active) = false;
+
+- platform: template
+  id: btn_start
+  name: "Start Batch"
+  on_press:
+  - lambda: |-
+      // A dowel with less than 50 g of meat on it counts as empty and is ignored
+      float w1 = id(weight_1).state;
+      float w2 = id(weight_2).state;
+      if (id(batch_active) && !id(summary_done)) id(write_summary).execute(3);   // v3.4
+      id(start_1) = (!isnan(w1) && w1 > 50) ? w1 : 0;
+      id(start_2) = (!isnan(w2) && w2 > 50) ? w2 : 0;
+      id(batch_active) = true;
+      id(batch_minutes) = 0;
+      id(log_total) = 0;                       // v3.4: new cycle log
+      id(heat_min_acc) = 0;
+      id(summary_done) = false;
+      { auto now = id(sntp_time).now(); id(batch_epoch) = now.is_valid() ? now.timestamp : 0; }
+      id(loss_hist).fill(NAN);
+      id(loss_rate) = NAN;
+      id(auto_fans).turn_on();
+      ESP_LOGI("program", "Batch started, texture %d, target %.0f%%", id(texture), id(target_loss).state);
+
+# v3.3: one-tap starts for the web dashboard (same as the door screen's Wet / Medium / Dry)
+- platform: template
+  name: "Start Wet"
+  on_press:
+    - script.execute: { id: start_batch, tex: 0 }
+- platform: template
+  name: "Start Medium"
+  on_press:
+    - script.execute: { id: start_batch, tex: 1 }
+- platform: template
+  name: "Start Dry"
+  on_press:
+    - script.execute: { id: start_batch, tex: 2 }
+
+- platform: template
+  id: btn_end
+  name: "End Batch"
+  on_press:
+  - lambda: |-
+      if (id(batch_active) && !id(summary_done)) id(write_summary).execute(2);   // v3.4
+      id(batch_active) = false;
+      ESP_LOGI("program", "Batch ended after %d h", id(batch_minutes) / 60);
+
+- platform: restart
+  name: "Restart"
+
+- platform: template
+  id: btn_selftest
+  name: "Run Self Test"
+  on_press:
+    - script.execute: selftest_run
+
+- platform: template
+  id: btn_relay_test
+  name: "Relay Test 10 s"
+  on_press:
+    - lambda: 'id(relay_test) = true;'
+    - switch.turn_on: heater_relay
+    - logger.log: "selftest: relay ON for 10 s - relay LED should light, bulb on"
+    - delay: 10s
+    - lambda: 'id(relay_test) = false;'
+    - switch.turn_off: heater_relay
+    - logger.log: "selftest: relay OFF"
