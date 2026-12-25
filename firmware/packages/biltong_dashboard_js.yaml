@@ -1,4 +1,4 @@
-// Smart Biltong Box dashboard v1.4 (25 Dec 2026): Smart Biltong Box name, kudu badge and tab icon,
+// Smart Biltong Box dashboard v1.4 (25 Dec 2026): Droëwors start button; Smart Biltong Box name, kudu badge and tab icon,
 // "Amper daar!" near the end and "Lekker! Klaar." when done.
 // v1.3 (24 Dec 2026): adds the drying-cycle history card (chart, CSV download, past batches)
 // from the box's /log.json and /log.csv (firmware v3.4).
@@ -153,11 +153,12 @@
     '<div class="row muted" style="gap:16px;font-size:13px"><span><b style="color:#E8A33D">━</b> Temperature °F</span><span><b style="color:#4FA3E0">━</b> Humidity %</span><span><b style="color:#3FA34D">━</b> Front rod loss %</span><span><b style="color:#B98BE0">━</b> Back rod loss %</span><span><b style="color:#9C2B2E">▮</b> Heat on</span></div>' +
     '<details><summary class="muted">Past batches ▾</summary><div id="bd-past" class="sub" style="margin-top:8px">No finished batches yet.</div></details></section>' +
     '<section class="card row" style="justify-content:space-between">' +
-    '<div style="flex:1 1 240px"><h2 style="margin-bottom:4px">Start a new batch</h2><div class="muted">Hang the meat, then pick how you like it. The box does the rest.</div></div>' +
+    '<div style="flex:1 1 240px"><h2 style="margin-bottom:4px">Start a new batch</h2><div class="muted">Hang the meat or wors, then pick how you like it. The box does the rest.</div></div>' +
     '<div class="row">' +
     '<button type="button" class="tex" style="background:#9C2B2E" data-start="Wet">Wet<span>50% loss</span></button>' +
     '<button type="button" class="tex" style="background:#B26A00" data-start="Medium">Medium<span>55% loss</span></button>' +
     '<button type="button" class="tex" style="background:#5D4037" data-start="Dry">Dry<span>62% loss</span></button>' +
+    '<button type="button" class="tex" style="background:#6A3D8F" data-start="Droewors">Droëwors<span>58% · snaps</span></button>' +
     '<button type="button" class="ghost" id="bd-end" style="height:64px">End batch</button></div></section>' +
     '<details class="card"><summary><h2>Advanced settings &amp; service</h2><span class="muted">Targets, tare scales, self test ▾</span></summary>' +
     '<div class="set">' + field("sp", "Temperature target (°F)", "°F") + field("loss", "Target weight loss (%)", "%") +
@@ -204,7 +205,7 @@
     var P = PHASES[ph] || PHASES.idle;
     var pill = $("phase"); pill.textContent = P[0]; pill.style.background = P[1];
     var running = ph && ph !== "idle" && ph !== "done";
-    var tex = txt("select", "Texture");
+    var tex = txt("select", "Texture"); if (tex === "Droewors") tex = "Droëwors";
     var hrs = num("sensor", "Batch Hours");
     var loss = num("sensor", "Weight Loss"), target = num("number", "Target Weight Loss");
     set("batch", (ph === "idle" || !ph) ? "No batch running" :
@@ -377,7 +378,7 @@
 
   var queued = false;
   // ---------- v1.3: drying-cycle history ----------
-  var TEX = ["Wet", "Medium", "Dry"], WHY = ["", "Done", "Ended", "Restarted", "Tared"];
+  var TEX = ["Wet", "Medium", "Dry", "Droëwors"], WHY = ["", "Done", "Ended", "Restarted", "Tared"];
   function dateOf(ep) { return ep ? new Date(ep * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "date unknown"; }
   function chart(rows) {
     if (!rows.length) return '<span class="muted">The first point is saved 15 minutes after a batch starts.</span>';

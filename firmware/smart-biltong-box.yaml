@@ -3,7 +3,8 @@
 # (stored as GitHub Actions secrets and written into secrets.yaml at build time).
 # Updates come from GitHub; a file can also be uploaded on the box's own page (Service page > update).
 #
-# Smart Biltong Box controller (v3.5, 25 Dec 2026: customer can change the web login on the dashboard
+# Smart Biltong Box controller (v3.5, 25 Dec 2026: Droewors program (texture 3: short surface stage, 72 F,
+#   steady airflow, 58% loss = snapping dry, 86 F cutoff); customer can change the web login on the dashboard
 #   (Service > Change login); door screen Settings > Reset login puts it back. Smart Biltong Box name everywhere - Home Assistant name,
 #   setup hotspot "Smart Biltong Box Setup"; drying rate sent to the door display for its "Amper daar" message.
 #   Address stays http://biltong-box.local and Home Assistant entity IDs don't change.)
@@ -354,7 +355,7 @@ globals:
   type: int
   restore_value: true
   initial_value: '0'
-- id: texture                 # 0 Wet, 1 Medium, 2 Dry
+- id: texture                 # 0 Wet, 1 Medium, 2 Dry, 3 Droewors (v3.5)
   type: int
   restore_value: true
   initial_value: '1'
@@ -1028,7 +1029,7 @@ interval:
       if (!isnan(loss)) {
         // Scales working: phases follow the meat
         if (id(batch_done).state) p = 4;
-        else if ((loss < 15 && hours < 48) || hours < 24) p = 1;   // surface: at least 24 h, at most 48 h
+        else if (id(texture) == 3 ? hours < 6 : ((loss < 15 && hours < 48) || hours < 24)) p = 1;   // surface: biltong 24-48 h; droewors 6 h (the casing)
         else if (loss < target - 10) p = 2;
         else p = 3;
       } else {
@@ -1079,6 +1080,8 @@ interval:
       static const float CIRC[5] = {20, 40,     25,    20,    20};
       float target_rh = (p == 1) ? id(rh_early).state : id(rh_late).state;
       float base = BASE[p], circ = CIRC[p];
+      // v3.5 droewors: thin sausage, keep the air moving steadily through drying and finishing
+      if (id(texture) == 3 && p >= 2 && p <= 3) { base = std::max(base, 35.0f); circ = std::max(circ, 35.0f); }
 
       // Case-hardening guard: losing weight too fast early on -> ease the airflow, aim wetter
       float rate = id(loss_rate);
@@ -1141,21 +1144,25 @@ script:
       id(summary_done) = true;
       ESP_LOGI("log", "Batch summary written: %.1f%% in %.1f h, reason %d", loss10 / 10.0f, h10 / 10.0f, reason);
 
-  # One-tap start from the door screen: texture 0 Wet, 1 Medium, 2 Dry.
-  # Sets the program values (24 C / 75 F, RH 50% early then 55%) and starts the batch.
+  # One-tap start from the door screen: texture 0 Wet, 1 Medium, 2 Dry, 3 Droewors.
+  # Biltong: 24 C / 75 F, RH 50% early then 55%, cutoff 35 C / 95 F.
+  # Droewors (v3.5): 22.2 C / 72 F (keeps the fat from going greasy), RH 55% then 50%, cutoff 30 C / 86 F.
 - id: start_batch
   parameters:
     tex: int
   then:
   - lambda: |-
-      static const char *OPT[3] = {"Wet", "Medium", "Dry"};
+      static const char *OPT[4] = {"Wet", "Medium", "Dry", "Droewors"};
+      int tx = (tex < 0 || tex > 3) ? 1 : tex;
+      bool wors = tx == 3;
       auto s = id(texture_sel).make_call();
-      s.set_option(OPT[tex]);
+      s.set_option(OPT[tx]);
       s.perform();
-      auto a = id(rh_early).make_call(); a.set_value(50); a.perform();
-      auto b = id(rh_late).make_call();  b.set_value(55); b.perform();
+      auto a = id(rh_early).make_call(); a.set_value(wors ? 55 : 50); a.perform();
+      auto b = id(rh_late).make_call();  b.set_value(wors ? 50 : 55); b.perform();
+      auto k = id(cutoff_temp).make_call(); k.set_value(wors ? 30 : 35); k.perform();
       auto t = id(box_thermostat).make_call();
-      t.set_target_temperature(24.0f);
+      t.set_target_temperature(wors ? 22.2f : 24.0f);
       t.perform();
   - delay: 200ms
   - button.press: btn_start
@@ -1169,7 +1176,7 @@ script:
       // v3: the display sends seq * 1000 + code
       //   1 Start, 2 Tare, 3 Auto fans; 100+i setpoint 18+i/2; 200+i target loss 30+i;
       //   300+i RH early 40+i; 400+i RH late 30+i; 500+i cutoff 30+i
-      //   v3.5: 5 reset web login;  v3.2: 4 End batch; 600+i start a batch with texture i (0 Wet, 1 Medium, 2 Dry)
+      //   v3.5: 5 reset web login;  v3.2: 4 End batch; 600+i start a batch with texture i (0 Wet, 1 Medium, 2 Dry, 3 Droewors)
       int seq = v / 1000, code = v % 1000;
       if (id(last_cmd_seq) < 0) { id(last_cmd_seq) = seq; return; }   // first packet after boot: just sync
       if (seq == id(last_cmd_seq)) return;
@@ -1186,7 +1193,7 @@ script:
         web_server_base::global_web_server_base->set_auth_password("${factory_pass}");
         ESP_LOGW("login", "Web login reset to the factory login from the door screen");
       }
-      else if (field == 6 && i <= 2) id(start_batch).execute(i);
+      else if (field == 6 && i <= 3) id(start_batch).execute(i);
       else if (field == 1 && i <= 32) {
         auto call = id(box_thermostat).make_call();
         call.set_target_temperature(18.0f + i / 2.0f);
@@ -1278,14 +1285,14 @@ select:
 - platform: template
   id: texture_sel
   name: "Texture"
-  options: ["Wet", "Medium", "Dry"]
+  options: ["Wet", "Medium", "Dry", "Droewors"]
   initial_option: "Medium"
   optimistic: true
   restore_value: true
   on_value:
   - lambda: |-
       id(texture) = (int) i;
-      static const float TARGET[3] = {50, 55, 62};   // % weight loss: wet centre / medium / dry
+      static const float TARGET[4] = {50, 55, 62, 58};   // % weight loss: wet centre / medium / dry / droewors snapping dry
       auto c = id(target_loss).make_call();
       c.set_value(TARGET[i]);
       c.perform();
@@ -1340,6 +1347,10 @@ button:
   name: "Start Dry"
   on_press:
     - script.execute: { id: start_batch, tex: 2 }
+- platform: template
+  name: "Start Droewors"         # v3.5
+  on_press:
+    - script.execute: { id: start_batch, tex: 3 }
 
 - platform: template
   id: btn_end

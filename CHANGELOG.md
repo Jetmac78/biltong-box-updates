@@ -7,6 +7,9 @@ installed from ESPHome Device Builder.
 
 ## Box v3.5 — product build (not published yet)
 - Built by GitHub Actions from `firmware/smart-biltong-box.yaml`; no personal passwords inside.
+- New Droewors program (texture 3): 6 h surface stage for the casing, 72 F, humidity 55% then 50%,
+  steady airflow, done at 58% weight loss (snapping dry), 86 F over-temperature cutoff. "Start Droewors"
+  on the dashboard and a fourth button on the door screen (display v3.5). Biltong starts now reset the cutoff to 95 F.
 - Customers can change the web login (dashboard: Advanced settings & service > Change login).
   It is stored on the box. Door screen Settings > press and hold Reset login restores the factory login
   (needs display v3.5).
