@@ -7,6 +7,8 @@ installed from ESPHome Device Builder.
 
 ## Box v3.5 — product build (not published yet)
 - Built by GitHub Actions from `firmware/smart-biltong-box.yaml`; no personal passwords inside.
+- Dry rooms: when the box air is more than 8% drier than the humidity target, the exhaust fan drops
+  from its 15% floor to 5% so the box keeps the meat's own moisture (circulation keeps running).
 - New Droewors program (texture 3): 6 h surface stage for the casing, 72 F, humidity 55% then 50%,
   steady airflow, done at 58% weight loss (snapping dry), 86 F over-temperature cutoff. "Start Droewors"
   on the dashboard and a fourth button on the door screen (display v3.5). Biltong starts now reset the cutoff to 95 F.

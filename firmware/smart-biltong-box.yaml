@@ -3,7 +3,8 @@
 # (stored as GitHub Actions secrets and written into secrets.yaml at build time).
 # Updates come from GitHub; a file can also be uploaded on the box's own page (Service page > update).
 #
-# Smart Biltong Box controller (v3.5, 25 Dec 2026: Droewors program (texture 3: short surface stage, 72 F,
+# Smart Biltong Box controller (v3.5, 25 Dec 2026: exhaust drops to a trickle when the air is 8+ % drier than the
+#   humidity target; Droewors program (texture 3: short surface stage, 72 F,
 #   steady airflow, 58% loss = snapping dry, 86 F cutoff); customer can change the web login on the dashboard
 #   (Service > Change login); door screen Settings > Reset login puts it back. Smart Biltong Box name everywhere - Home Assistant name,
 #   setup hotspot "Smart Biltong Box Setup"; drying rate sent to the door display for its "Amper daar" message.
@@ -1095,7 +1096,10 @@ interval:
       if (!isnan(t) && t < target_t - 2.0 && p >= 1 && p <= 3) ex = std::min(ex, base);
       // Too warm (over 27 C / 80 F): dump heat whatever the phase
       if (!isnan(t) && t > 27.0) ex = std::max(ex, 70.0f);
-      ex = std::max(15.0f, std::min(ex, 100.0f));
+      // v3.5: room air much drier than the target (winter): let the exhaust drop to a trickle so the box
+      // holds on to the meat's own moisture. Circulation keeps running; too-warm still forces 70 % above.
+      float ex_min = (!isnan(rh) && p >= 1 && p <= 3 && rh < target_rh - 8.0f) ? 5.0f : 15.0f;
+      ex = std::max(ex_min, std::min(ex, 100.0f));
       // Uneven air between the probes: more circulation
       if (!isnan(spread) && spread > 1.0 && p >= 1 && p <= 3) circ = std::max(circ, 45.0f);
 
