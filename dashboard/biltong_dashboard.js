@@ -382,16 +382,18 @@
   function dateOf(ep) { return ep ? new Date(ep * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "date unknown"; }
   function chart(rows) {
     if (!rows.length) return '<span class="muted">The first point is saved 15 minutes after a batch starts.</span>';
-    var W = 900, H = 260, L = 38, R = 38, T = 10, B = 26, iw = W - L - R, ih = H - T - B;
+    // v1.4: a narrower drawing on phones so the labels stay readable; left axis now 20..100 so dry-room humidity shows
+    var phone = (window.innerWidth || 900) < 640, FS = phone ? 13 : 11;
+    var W = phone ? 420 : 900, H = phone ? 300 : 260, L = 34, R = 38, T = 10, B = 26, iw = W - L - R, ih = H - T - B;
     var maxH = Math.max(6, rows[rows.length - 1][0] / 60);
     function X(min) { return L + (min / 60) / maxH * iw; }
-    function Yl(v) { return T + ih - (v - 40) / 60 * ih; }        // left axis: 40..100 (°F and RH %)
+    function Yl(v) { return T + ih - (v - 20) / 80 * ih; }        // left axis: 20..100 (°F and RH %)
     function Yr(v) { return T + ih - v / 70 * ih; }               // right axis: 0..70 % loss
     var out = ['<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto" role="img" aria-label="Batch history chart">'];
-    for (var g = 40; g <= 100; g += 20) out.push('<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Yl(g) + '" y2="' + Yl(g) + '" stroke="#26313B"/><text x="' + (L - 6) + '" y="' + (Yl(g) + 4) + '" fill="#8A99A6" font-size="11" text-anchor="end">' + g + '</text>');
-    for (var r2 = 0; r2 <= 70; r2 += 35) out.push('<text x="' + (W - R + 6) + '" y="' + (Yr(r2) + 4) + '" fill="#8A99A6" font-size="11">' + r2 + '%</text>');
+    for (var g = 20; g <= 100; g += 20) out.push('<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Yl(g) + '" y2="' + Yl(g) + '" stroke="#26313B"/><text x="' + (L - 6) + '" y="' + (Yl(g) + 4) + '" fill="#8A99A6" font-size="' + FS + '" text-anchor="end">' + g + '</text>');
+    for (var r2 = 0; r2 <= 70; r2 += 35) out.push('<text x="' + (W - R + 6) + '" y="' + (Yr(r2) + 4) + '" fill="#8A99A6" font-size="' + FS + '">' + r2 + '%</text>');
     var step = maxH > 72 ? 24 : (maxH > 24 ? 12 : 6);
-    for (var hh = 0; hh <= maxH; hh += step) out.push('<text x="' + X(hh * 60) + '" y="' + (H - 6) + '" fill="#8A99A6" font-size="11" text-anchor="middle">' + hh + ' h</text>');
+    for (var hh = 0; hh <= maxH; hh += step) out.push('<text x="' + X(hh * 60) + '" y="' + (H - 6) + '" fill="#8A99A6" font-size="' + FS + '" text-anchor="middle">' + hh + ' h</text>');
     var bw = Math.max(1, iw / maxH / 4);
     rows.forEach(function (r) { if (r[4] > 0) out.push('<rect x="' + (X(r[0]) - bw) + '" y="' + (T + ih - 6) + '" width="' + bw + '" height="6" fill="#9C2B2E" opacity="' + (0.25 + r[4] / 133) + '"/>'); });
     function line(color, pick) {
@@ -399,8 +401,8 @@
       rows.forEach(function (r) { var v = pick(r); if (v == null) { pen = false; return; } d += (pen ? "L" : "M") + X(r[0]).toFixed(1) + " " + v.toFixed(1); pen = true; });
       if (d) out.push('<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linejoin="round"/>');
     }
-    line("#E8A33D", function (r) { return r[1] === 1023 ? null : Yl(Math.max(40, Math.min(100, r[1] / 10 * 1.8 + 32))); });
-    line("#4FA3E0", function (r) { return r[2] === 127 ? null : Yl(Math.max(40, Math.min(100, r[2]))); });
+    line("#E8A33D", function (r) { return r[1] === 1023 ? null : Yl(Math.max(20, Math.min(100, r[1] / 10 * 1.8 + 32))); });
+    line("#4FA3E0", function (r) { return r[2] === 127 ? null : Yl(Math.max(20, Math.min(100, r[2]))); });
     line("#3FA34D", function (r) { return r[7] === 1023 ? null : Yr(Math.max(0, Math.min(70, r[7] / 10 - 20))); });
     line("#B98BE0", function (r) { return r[8] === 1023 ? null : Yr(Math.max(0, Math.min(70, r[8] / 10 - 20))); });
     out.push("</svg>");
