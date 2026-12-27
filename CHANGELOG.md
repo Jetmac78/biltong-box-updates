@@ -22,7 +22,12 @@ installed from ESPHome Device Builder.
   and "Time Left Mode" sensors, sent to the door screen and dashboard). Says "slowing" when the target may
   not be reached at the current settings. On the test batch: about 3 h off on average, against about 7 h for the
   old straight-line estimate, which was always too early.
-- Dashboard v1.5: time left from the box; temperature and humidity lines on the history chart smoothed (2 h average).
+- Humidity adjusts the heat ("Humidity Adjusts Heat", on by default): when the box is more than 5% under its
+  humidity target, the thermostat steps down 0.9 F every 15 min, up to 5.4 F cooler and never below 68 F; when it is
+  more than 5% over, it steps up, up to 3.6 F warmer (kept under 79 F and 4 C below the cutoff). Within 5% of the
+  target it holds. The temperature you pick stays the starting point: any change from the door screen, Home
+  Assistant or a new batch resets the correction. New sensors "Humidity Heat Offset" and "Chosen Temperature".
+- Dashboard v1.5: time left from the box; temperature and humidity lines on the history chart smoothed (2 h average); shows when the box is running cooler or warmer than the temperature you picked.
 - Firmware upload from a computer now goes through the box's own page (behind the login),
   not ESPHome's network push.
 - Dashboard 1.4: Smart Biltong Box name, badge and tab icon; Amper daar / Lekker! Klaar messages;

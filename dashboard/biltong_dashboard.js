@@ -1,5 +1,6 @@
 // Smart Biltong Box dashboard v1.5 (26 Dec 2026): time left from the box's drying curve (firmware 3.5);
-// smoother temperature and humidity lines on the history chart.
+// smoother temperature and humidity lines on the history chart; shows when the box runs cooler or warmer than the
+// chosen temperature to hold the humidity (firmware 3.5 "Humidity Adjusts Heat").
 // v1.4 (25 Dec 2026): Droëwors start button; Smart Biltong Box name, kudu badge and tab icon,
 // "Amper daar!" near the end and "Lekker! Klaar." when done.
 // v1.3 (24 Dec 2026): adds the drying-cycle history card (chart, CSV download, past batches)
@@ -242,7 +243,12 @@
     set("fans", auto ? (isAuto ? "Auto" : "Manual") : "--");
     set("auto", auto ? (isAuto ? "Automatic (tap for manual)" : "Manual (tap for automatic)") : "--");
     var cl = g("climate", "Thermostat"), sp = cl ? parseFloat(cl.target_temperature != null ? cl.target_temperature : cl.target_temperature_low) : NaN;
-    set("sp", isNaN(sp) ? "--" : fmt(cToF(sp)) + "°F");
+    // v1.5: the box may run cooler or warmer than the chosen temperature to keep the humidity on target
+    var chosen = num("sensor", "Chosen Temperature"), adj = num("sensor", "Humidity Heat Offset");
+    var spTxt = isNaN(sp) ? "--" : fmt(cToF(sp)) + "°F";
+    if (!isNaN(sp) && !isNaN(adj) && Math.abs(adj) >= 0.4 && !isNaN(chosen))
+      spTxt += " (you picked " + fmt(cToF(chosen)) + "°F; " + (adj < 0 ? "cooler to keep the air damper" : "warmer to dry the air") + ")";
+    set("sp", spTxt);
 
     // rods
     [[1, "Rod 1"], [2, "Rod 2"]].forEach(function (r) {
@@ -277,7 +283,7 @@
     }
 
     // settings fields: fill once, and again when not being edited
-    fillField("sp", isNaN(sp) ? NaN : Math.round(cToF(sp)));
+    fillField("sp", !isNaN(chosen) ? Math.round(cToF(chosen)) : (isNaN(sp) ? NaN : Math.round(cToF(sp))));
     fillField("loss", target);
     fillField("rhe", num("number", "Humidity Target Early"));
     fillField("rhl", num("number", "Humidity Target Late"));

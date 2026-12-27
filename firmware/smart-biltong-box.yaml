@@ -10,6 +10,8 @@
 #   setup hotspot "Smart Biltong Box Setup"; drying rate sent to the door display for its "Amper daar" message.
 #   Time left now follows the drying curve (fast at first, slower and slower) with a 4 h smoothed rate, sent to
 #   the door screen and the dashboard as "Time Left"; says "slowing" when the target may not be reached.
+#   Humidity adjusts the heat: too dry -> thermostat steps down 0.9 F every 15 min (up to 5.4 F, not below 68 F);
+#   too damp -> up to 3.6 F warmer. The temperature you pick is kept as the starting point ("Humidity Adjusts Heat").
 #   Address stays http://biltong-box.local and Home Assistant entity IDs don't change.)
 # v3.4, 24 Dec 2026: drying-cycle log + batch history
 #   (every 15 min, kept through power cuts) at /log.json and /log.csv, shown on the dashboard;
@@ -379,6 +381,18 @@ globals:
 - id: eta_hours               # v3.5: hours to the target weight loss (NAN = not known yet / not reachable)
   type: float
   initial_value: 'NAN'
+- id: sp_base                 # v3.5: the temperature the user (or the program) picked, C
+  type: float
+  restore_value: true
+  initial_value: 'NAN'
+- id: sp_applied              # v3.5: what the box last wrote to the thermostat, C
+  type: float
+  restore_value: true
+  initial_value: 'NAN'
+- id: rh_offset               # v3.5: humidity correction added to sp_base, C (negative = cooler, damper air)
+  type: float
+  restore_value: true
+  initial_value: '0'
 - id: eta_finish              # v3.5: smoothed predicted finish, hours since Start
   type: float
   initial_value: 'NAN'
@@ -449,6 +463,12 @@ switch:
 - platform: template
   id: auto_fans
   name: "Auto Fan Control"
+  optimistic: true
+  restore_mode: RESTORE_DEFAULT_ON
+
+- platform: template              # v3.5: lower the heat when the box is too dry, raise it a little when too damp
+  id: rh_heat
+  name: "Humidity Adjusts Heat"
   optimistic: true
   restore_mode: RESTORE_DEFAULT_ON
 
@@ -784,6 +804,23 @@ sensor:
   update_interval: 10s
   lambda: return id(box_thermostat).target_temperature;
 
+- platform: template              # v3.5
+  id: rh_offset_sensor
+  name: "Humidity Heat Offset"
+  unit_of_measurement: "°F"
+  accuracy_decimals: 1
+  update_interval: 60s
+  lambda: return id(rh_offset) * 1.8f;
+
+- platform: template              # v3.5
+  id: sp_base_sensor
+  name: "Chosen Temperature"
+  unit_of_measurement: "°C"
+  device_class: temperature
+  accuracy_decimals: 1
+  update_interval: 60s
+  lambda: return id(sp_base);
+
 - platform: template
   id: tx_target_loss
   internal: true
@@ -1040,6 +1077,44 @@ interval:
   - script.execute:
       id: heater_set
       heat: !lambda 'return id(heater_cmd);'
+
+  # ---------- v3.5: humidity adjusts the heat (every 15 min) ----------
+  # Warm air is drier air. When the box is well under its humidity target (dry winter room), the box
+  # lowers the thermostat in small steps; when it's well over (damp summer room), it raises it a little.
+  # The temperature you picked is kept: any change from the door screen, Home Assistant or a new batch
+  # becomes the new starting point and the correction starts again from zero.
+- interval: 15min
+  then:
+  - lambda: |-
+      float cur = id(box_thermostat).target_temperature;
+      if (isnan(cur)) return;
+      if (isnan(id(sp_base)) || isnan(id(sp_applied)) || fabsf(cur - id(sp_applied)) > 0.05f) {
+        id(sp_base) = cur;                      // someone picked a new temperature
+        id(rh_offset) = 0;
+      }
+      int p = id(dry_phase);
+      float rh = id(box_rh).state, target_rh = id(rh_target_now);
+      float off = id(rh_offset);
+      if (id(rh_heat).state && id(auto_fans).state && p >= 1 && p <= 3 && !isnan(rh)) {   // needs auto fans: they set the humidity target
+        float err = rh - target_rh;
+        if (err < -5.0f) off -= 0.5f;           // too dry: 0.9 F cooler
+        else if (err > 5.0f) off += 0.5f;       // too damp: 0.9 F warmer
+        // within 5 % of the target: hold the correction that got it there
+        off = std::max(-3.0f, std::min(2.0f, off));       // at most 5.4 F cooler or 3.6 F warmer
+      } else off = 0;
+      float hi = std::min(26.0f, id(cutoff_temp).state - 4.0f);     // stay clear of the 80 F heat dump and the cutoff
+      float sp = id(sp_base) + off;
+      sp = std::max(std::min(20.0f, id(sp_base)), std::min(std::max(hi, id(sp_base)), sp));   // never below 68 F, never above what you picked if that's already high
+      off = sp - id(sp_base);
+      id(rh_offset) = off;
+      sp = roundf(sp * 4.0f) / 4.0f;
+      if (fabsf(sp - cur) >= 0.2f) {
+        ESP_LOGI("program", "Humidity %.0f%% vs %.0f%%: thermostat %.2f -> %.2f C (offset %.1f C)", rh, target_rh, cur, sp, off);
+        auto c = id(box_thermostat).make_call();
+        c.set_target_temperature(sp);
+        c.perform();
+        id(sp_applied) = sp;
+      } else id(sp_applied) = cur;
 
   # ---------- Drying program clock and phase (every 60 s) ----------
 - interval: 60s
