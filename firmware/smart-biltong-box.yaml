@@ -296,11 +296,11 @@ globals:
 - id: web_user
   type: std::array<char, 33>
   restore_value: true
-  initial_value: '{}'
+  initial_value: 'std::array<char, 33>{}'
 - id: web_pass
   type: std::array<char, 65>
   restore_value: true
-  initial_value: '{}'
+  initial_value: 'std::array<char, 65>{}'
   # ---------- v3.4 drying-cycle log (15-min samples, 5 days, kept through power cuts) ----------
   # Each sample is 2 words. w0: temp C*10 (10 bits) | RH (7) | phase (3) | heat % (7) | exhaust %/4 (5)
   #                         w1: rod1 loss (%+20)*10 (10) | rod2 loss (10) | circ %/4 (5) | 7 spare
