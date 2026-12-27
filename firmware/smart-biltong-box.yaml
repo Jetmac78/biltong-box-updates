@@ -8,6 +8,8 @@
 #   steady airflow, 58% loss = snapping dry, 86 F cutoff); customer can change the web login on the dashboard
 #   (Service > Change login); door screen Settings > Reset login puts it back. Smart Biltong Box name everywhere - Home Assistant name,
 #   setup hotspot "Smart Biltong Box Setup"; drying rate sent to the door display for its "Amper daar" message.
+#   Time left now follows the drying curve (fast at first, slower and slower) with a 4 h smoothed rate, sent to
+#   the door screen and the dashboard as "Time Left"; says "slowing" when the target may not be reached.
 #   Address stays http://biltong-box.local and Home Assistant entity IDs don't change.)
 # v3.4, 24 Dec 2026: drying-cycle log + batch history
 #   (every 15 min, kept through power cuts) at /log.json and /log.csv, shown on the dashboard;
@@ -248,7 +250,9 @@ packet_transport:
   - tx_phase
   - tx_hours
   - tx_texture
-  - loss_rate_sensor           # v3.5: % per hour, for the display's "about 8 h to go"
+  - loss_rate_sensor           # v3.5: % per hour, smoothed over 4 h
+  - eta_sensor                 # v3.5: hours to target, from the drying curve
+  - eta_mode_sensor            # v3.5: 0 none, 1 rough, 2 curve, 3 slowing
   binary_sensors: &tx_binary
   - heat_on
   - tx_auto_fans
@@ -363,12 +367,24 @@ globals:
 - id: dry_phase               # 0 idle, 1 surface drying, 2 drying, 3 finishing, 4 done
   type: int
   initial_value: '0'
-- id: loss_hist               # batch weight loss every 30 min, newest first (2 h of history)
-  type: std::array<float, 5>
-  initial_value: '{{NAN, NAN, NAN, NAN, NAN}}'
-- id: loss_rate               # % per hour over the last 2 h (NAN until there is data)
+- id: loss_hist               # v3.5: batch weight loss every 15 min, newest first (16 h of history)
+  type: std::array<float, 64>
+  initial_value: '[]{ std::array<float, 64> a; a.fill(NAN); return a; }()'
+- id: rate_hist               # v3.5: smoothed drying rate at each of those samples, %/h
+  type: std::array<float, 64>
+  initial_value: '[]{ std::array<float, 64> a; a.fill(NAN); return a; }()'
+- id: loss_rate               # v3.5: % per hour, least-squares slope over the last 4 h (NAN until there is data)
   type: float
   initial_value: 'NAN'
+- id: eta_hours               # v3.5: hours to the target weight loss (NAN = not known yet / not reachable)
+  type: float
+  initial_value: 'NAN'
+- id: eta_finish              # v3.5: smoothed predicted finish, hours since Start
+  type: float
+  initial_value: 'NAN'
+- id: eta_mode                # v3.5: 0 not enough data, 1 rough (straight line), 2 drying curve, 3 slowing, may not reach target
+  type: int
+  initial_value: '0'
 - id: rh_target_now
   type: float
   initial_value: '60'
@@ -748,6 +764,21 @@ sensor:
   lambda: return id(loss_rate);
 
 - platform: template
+  id: eta_sensor
+  name: "Time Left"
+  unit_of_measurement: "h"
+  accuracy_decimals: 1
+  update_interval: 60s
+  lambda: 'return (id(batch_active) && id(dry_phase) != 4) ? id(eta_hours) : NAN;'
+
+- platform: template
+  id: eta_mode_sensor
+  name: "Time Left Mode"
+  accuracy_decimals: 0
+  update_interval: 60s
+  lambda: 'return id(batch_active) ? (float) id(eta_mode) : 0.0f;'
+
+- platform: template
   id: tx_setpoint
   internal: true
   update_interval: 10s
@@ -1019,12 +1050,64 @@ interval:
       float hours = id(batch_minutes) / 60.0f;
       float loss = id(weight_loss).state;
       float target = id(target_loss).state;
-      // Weight-loss history every 30 min -> drying rate over the last 2 h
-      if (id(batch_minutes) % 30 == 0) {
+      // v3.5: weight-loss history every 15 min -> smoothed drying rate and time left.
+      // Meat dries fast at first and slower and slower, so the time left follows the slowing curve,
+      // not a straight line from the last 2 h.
+      if (id(batch_minutes) % 15 == 0) {
         auto &h = id(loss_hist);
-        for (int k = 4; k > 0; k--) h[k] = h[k - 1];
+        auto &r = id(rate_hist);
+        if (id(batch_minutes) == 15) { h.fill(NAN); r.fill(NAN); }
+        for (int k = 63; k > 0; k--) { h[k] = h[k - 1]; r[k] = r[k - 1]; }
         h[0] = loss;
-        id(loss_rate) = (!isnan(h[0]) && !isnan(h[4])) ? (h[0] - h[4]) / 2.0f : NAN;
+        r[0] = NAN;
+        // Drying rate: least-squares slope over the last 4 h (17 samples), so one bump or door opening barely moves it
+        {
+          float sx = 0, sy = 0, sxx = 0, sxy = 0; int n = 0;
+          for (int k = 0; k < 17; k++) if (!isnan(h[k])) {
+            float x = -0.25f * k; sx += x; sy += h[k]; sxx += x * x; sxy += x * h[k]; n++;
+          }
+          float den = n * sxx - sx * sx;
+          if (n >= 9 && den > 0) r[0] = (n * sxy - sx * sy) / den;
+        }
+        id(loss_rate) = r[0];
+        // Time left: fit how fast the rate is falling over the last 12 h (rate = r_now * e^(-k t)),
+        // then solve for when the loss reaches the target. Too little data -> straight line (rough).
+        float eta = NAN; int mode = 0; float dl = target - loss;
+        if (!isnan(loss) && !isnan(r[0]) && r[0] > 0.02f) {
+          if (dl <= 0) { eta = 0; mode = 2; }
+          else {
+            eta = dl / r[0]; mode = 1;
+            float sx = 0, sy = 0, sxx = 0, sxy = 0; int n = 0;
+            for (int k = 0; k <= 48; k++) {
+              if (hours - 0.25f * k < 2.0f) break;                 // skip the first 2 h (vinegar drip)
+              if (isnan(r[k]) || r[k] <= 0.02f) continue;
+              float x = -0.25f * k, y = logf(r[k]);
+              sx += x; sy += y; sxx += x * x; sxy += x * y; n++;
+            }
+            float den = n * sxx - sx * sx;
+            if (n >= 12 && den > 0) {
+              float slope = (n * sxy - sx * sy) / den;
+              float rn = expf((sy - slope * sx) / n);                // fitted rate now
+              float kk = -slope;                                     // how fast the rate falls, per hour
+              if (kk < 0.005f) { eta = dl / rn; mode = 2; }
+              else {
+                float q = kk * dl / rn;
+                if (q < 0.97f) { eta = -logf(1.0f - q) / kk; mode = 2; }
+                else { eta = NAN; mode = 3; }
+              }
+            }
+            if (!isnan(eta) && eta > 240.0f) { eta = NAN; mode = 3; }
+          }
+        }
+        // Steady the shown number: blend the predicted finish time over about the last hour
+        if (isnan(eta)) id(eta_finish) = NAN;
+        else {
+          float fin = hours + eta;
+          id(eta_finish) = isnan(id(eta_finish)) ? fin : 0.75f * id(eta_finish) + 0.25f * fin;
+          eta = std::max(0.0f, id(eta_finish) - hours);
+        }
+        id(eta_hours) = eta;
+        id(eta_mode) = mode;
       }
       int p;
       if (!isnan(loss)) {
@@ -1334,7 +1417,11 @@ button:
       id(summary_done) = false;
       { auto now = id(sntp_time).now(); id(batch_epoch) = now.is_valid() ? now.timestamp : 0; }
       id(loss_hist).fill(NAN);
+      id(rate_hist).fill(NAN);
       id(loss_rate) = NAN;
+      id(eta_hours) = NAN;
+      id(eta_mode) = 0;
+      id(eta_finish) = NAN;
       id(auto_fans).turn_on();
       ESP_LOGI("program", "Batch started, texture %d, target %.0f%%", id(texture), id(target_loss).state);
 

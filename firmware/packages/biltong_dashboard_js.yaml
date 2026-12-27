@@ -1,4 +1,6 @@
-// Smart Biltong Box dashboard v1.4 (25 Dec 2026): Droëwors start button; Smart Biltong Box name, kudu badge and tab icon,
+// Smart Biltong Box dashboard v1.5 (26 Dec 2026): time left from the box's drying curve (firmware 3.5);
+// smoother temperature and humidity lines on the history chart.
+// v1.4 (25 Dec 2026): Droëwors start button; Smart Biltong Box name, kudu badge and tab icon,
 // "Amper daar!" near the end and "Lekker! Klaar." when done.
 // v1.3 (24 Dec 2026): adds the drying-cycle history card (chart, CSV download, past batches)
 // from the box's /log.json and /log.csv (firmware v3.4).
@@ -220,10 +222,17 @@
       se.setAttribute("data-k", sk);
       se.innerHTML = steps.map(function (s, i) { return i === idx ? '<b style="color:#E8ECEF">' + s + "</b>" : s; }).join(" → ");
     }
+    // v1.5: time left comes from the box's drying-curve estimate (firmware 3.5); older boxes: straight line
     var rate = num("sensor", "Drying Rate"), eta = "";
+    var left = num("sensor", "Time Left"), mode = num("sensor", "Time Left Mode");
+    function dur(h) { return h < 36 ? Math.max(1, Math.round(h)) + " h" : fmt(h / 24, 1) + " days"; }
     if (running && rate > 0.02 && !isNaN(loss) && !isNaN(target) && target > loss) {
-      var h = (target - loss) / rate;
-      eta = (ph === "finishing" ? "Amper daar! " : "") + "Losing " + fmt(rate, 1) + "% an hour · about " + (h < 36 ? Math.round(h) + " h" : fmt(h / 24, 1) + " days") + " to go";
+      var pre = (ph === "finishing" ? "Amper daar! " : "") + "Losing " + fmt(rate, 2) + "% an hour · ";
+      if (mode === 3) eta = pre + "drying is slowing, may not reach " + fmt(target) + "% at these settings. Check it by feel.";
+      else if (!isNaN(left) && mode === 2) eta = pre + "about " + dur(left) + " to go";
+      else if (!isNaN(left) && mode === 1) eta = pre + "roughly " + dur(left) + " to go (early guess)";
+      else if (isNaN(mode)) eta = pre + "about " + dur((target - loss) / rate) + " to go";
+      else eta = pre + "working out time left…";
     } else if (ph === "done") eta = "Lekker! Klaar. Target reached, take it out when you're ready.";
     set("eta", eta);
 
@@ -396,15 +405,23 @@
     for (var hh = 0; hh <= maxH; hh += step) out.push('<text x="' + X(hh * 60) + '" y="' + (H - 6) + '" fill="#8A99A6" font-size="' + FS + '" text-anchor="middle">' + hh + ' h</text>');
     var bw = Math.max(1, iw / maxH / 4);
     rows.forEach(function (r) { if (r[4] > 0) out.push('<rect x="' + (X(r[0]) - bw) + '" y="' + (T + ih - 6) + '" width="' + bw + '" height="6" fill="#9C2B2E" opacity="' + (0.25 + r[4] / 133) + '"/>'); });
-    function line(color, pick) {
-      var d = "", pen = false;
-      rows.forEach(function (r) { var v = pick(r); if (v == null) { pen = false; return; } d += (pen ? "L" : "M") + X(r[0]).toFixed(1) + " " + v.toFixed(1); pen = true; });
+    // v1.5: smooth each line with a centred moving average (k samples each side, 15 min apart) so the
+    // heater's on/off ripple doesn't hide the trend. Gaps (null) stay gaps.
+    function line(color, pick, k) {
+      var vals = rows.map(pick), d = "", pen = false;
+      if (k) vals = vals.map(function (v, i) {
+        if (v == null) return null;
+        var s = 0, n = 0;
+        for (var j = Math.max(0, i - k); j <= Math.min(vals.length - 1, i + k); j++) if (vals[j] != null) { s += vals[j]; n++; }
+        return s / n;
+      });
+      rows.forEach(function (r, i) { var v = vals[i]; if (v == null) { pen = false; return; } d += (pen ? "L" : "M") + X(r[0]).toFixed(1) + " " + v.toFixed(1); pen = true; });
       if (d) out.push('<path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linejoin="round"/>');
     }
-    line("#E8A33D", function (r) { return r[1] === 1023 ? null : Yl(Math.max(20, Math.min(100, r[1] / 10 * 1.8 + 32))); });
-    line("#4FA3E0", function (r) { return r[2] === 127 ? null : Yl(Math.max(20, Math.min(100, r[2]))); });
-    line("#3FA34D", function (r) { return r[7] === 1023 ? null : Yr(Math.max(0, Math.min(70, r[7] / 10 - 20))); });
-    line("#B98BE0", function (r) { return r[8] === 1023 ? null : Yr(Math.max(0, Math.min(70, r[8] / 10 - 20))); });
+    line("#E8A33D", function (r) { return r[1] === 1023 ? null : Yl(Math.max(20, Math.min(100, r[1] / 10 * 1.8 + 32))); }, 4);   // temperature: 2 h average
+    line("#4FA3E0", function (r) { return r[2] === 127 ? null : Yl(Math.max(20, Math.min(100, r[2]))); }, 4);                   // humidity: 2 h average
+    line("#3FA34D", function (r) { return r[7] === 1023 ? null : Yr(Math.max(0, Math.min(70, r[7] / 10 - 20))); }, 1);
+    line("#B98BE0", function (r) { return r[8] === 1023 ? null : Yr(Math.max(0, Math.min(70, r[8] / 10 - 20))); }, 1);
     out.push("</svg>");
     return out.join("");
   }

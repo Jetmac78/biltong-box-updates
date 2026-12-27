@@ -17,6 +17,12 @@ installed from ESPHome Device Builder.
   (needs display v3.5).
 - Name everywhere: Smart Biltong Box. Setup hotspot: "Smart Biltong Box Setup".
 - Sends the drying rate to the display for "Amper daar! about N h to go".
+- Time left follows the drying curve: the drying rate is smoothed over the last 4 h, and the box fits how
+  fast that rate is falling over the last 12 h to work out when the target will be reached (new "Time Left"
+  and "Time Left Mode" sensors, sent to the door screen and dashboard). Says "slowing" when the target may
+  not be reached at the current settings. On the test batch: about 3 h off on average, against about 7 h for the
+  old straight-line estimate, which was always too early.
+- Dashboard v1.5: time left from the box; temperature and humidity lines on the history chart smoothed (2 h average).
 - Firmware upload from a computer now goes through the box's own page (behind the login),
   not ESPHome's network push.
 - Dashboard 1.4: Smart Biltong Box name, badge and tab icon; Amper daar / Lekker! Klaar messages;
